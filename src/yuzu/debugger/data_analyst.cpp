@@ -42,13 +42,32 @@
 
 #include <QFileDialog>
 #include <QMessageBox>
+#include <QMetaObject>
+#include <QThread>
+
+namespace {
+std::mutex log_widget_mutex;
+DataAnalystWidget* log_widget = nullptr;
+
+void DispatchLogToView(std::string message, Qt::ConnectionType connection_type) {
+    std::unique_lock lock{log_widget_mutex};
+    auto* widget = log_widget;
+    if (!widget) {
+        return;
+    }
+    if (connection_type == Qt::AutoConnection && QThread::currentThread() == widget->thread()) {
+        lock.unlock();
+        widget->AddLog(message);
+        return;
+    }
+    QMetaObject::invokeMethod(widget, [widget, _message = std::move(message)] {
+        widget->AddLog(_message);
+    }, Qt::QueuedConnection);
+}
+} // namespace
 
 namespace Core {
     struct MainThreadCaller::Impl {
-        Impl(DataAnalystWidget& widget) :data_widget(widget) {
-
-        }
-
         /// Request a host GPU memory flush from the CPU.
         template <typename Func>
         [[nodiscard]] u64 RequestSyncOperation(Func&& action) {
@@ -68,12 +87,6 @@ namespace Core {
             sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
         }
 
-        template <typename Func>
-        inline void RequestAsyncOperation(Func&& action) {
-            std::scoped_lock lock{async_request_mutex};
-            async_requests.emplace_back(action);
-        }
-
         void TickWork() {
             std::unique_lock lck{ sync_request_mutex };
             while (!sync_requests.empty()) {
@@ -86,14 +99,6 @@ namespace Core {
                 sync_request_mutex.lock();
                 sync_request_cv.notify_all();
             }
-            {
-                std::scoped_lock lock(async_request_mutex);
-                while (!async_requests.empty()) {
-                    auto request = std::move(async_requests.front());
-                    async_requests.pop_front();
-                    request();
-                }
-            }
         }
 
         std::condition_variable sync_cv;
@@ -103,11 +108,6 @@ namespace Core {
         u64 last_sync_fence{};
         std::mutex sync_request_mutex;
         std::condition_variable sync_request_cv;
-
-        std::list<std::function<void()>> async_requests;
-        std::mutex async_request_mutex;
-
-        DataAnalystWidget& data_widget;
     };
 
     MainThreadCaller g_MainThreadCaller;
@@ -116,21 +116,19 @@ namespace Core {
 
     }
     void MainThreadCaller::Init(DataAnalystWidget& widget) {
-        impl = std::make_unique<Impl>(widget);
+        impl = std::make_unique<Impl>();
+        std::scoped_lock lock{log_widget_mutex};
+        log_widget = &widget;
     }
     void MainThreadCaller::TickWork() {
         if (impl)
             impl->TickWork();
     }
     void MainThreadCaller::SyncLogToView(const std::string& info)const {
-        impl->data_widget.AddLog(info);
+        DispatchLogToView(info, Qt::AutoConnection);
     }
     void MainThreadCaller::RequestLogToView(std::string&& msg) {
-        if (impl) {
-            impl->RequestAsyncOperation([this, moved_msg = std::move(msg)]() {
-                impl->data_widget.AddLog(moved_msg);
-            });
-        }
+        DispatchLogToView(std::move(msg), Qt::QueuedConnection);
     }
     std::vector<int64_t>* ReadThreadRegisters(const Kernel::KThread* pThread) {
         auto&& ctx = pThread->GetContext();
@@ -923,6 +921,12 @@ DataAnalystWidget::DataAnalystWidget(Core::System& system_, std::shared_ptr<Inpu
 }
 
 DataAnalystWidget::~DataAnalystWidget() {
+    {
+        std::scoped_lock lock{log_widget_mutex};
+        if (log_widget == this) {
+            log_widget = nullptr;
+        }
+    }
     if(updateTimer.isActive()){
         updateTimer.stop();
     }
@@ -1646,6 +1650,10 @@ void DataAnalystWidget::RestartGame() {
 }
 
 void DataAnalystWidget::AddLog(const std::string& info) {
+    if (QThread::currentThread() != thread()) {
+        QMetaObject::invokeMethod(this, [this, info] { AddLog(info); }, Qt::QueuedConnection);
+        return;
+    }
     new QListWidgetItem(tr(info.c_str()), listWidget);
 
     RemoveExcessResults();
