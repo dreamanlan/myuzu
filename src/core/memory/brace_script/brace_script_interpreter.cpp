@@ -977,7 +977,7 @@ protected:
         } else {
             // error
             std::stringstream ss;
-            ss << "expected onmessage(msg[, pool_num]){...};" << funcData.GetId() << " line "
+            ss << "expected on_message(msg[, pool_num]){...};" << funcData.GetId() << " line "
                << funcData.GetLine();
             LogError(ss.str());
             return false;
@@ -1046,7 +1046,7 @@ protected:
         if (hasError) {
             // error
             std::stringstream ss;
-            ss << "expected onmessage(msg[, pool_num])params($a:int,$b:int,...){...};"
+            ss << "expected on_message(msg[, pool_num])params($a:int,$b:int,...){...};"
                << funcData.GetId() << " line " << funcData.GetLine();
             LogError(ss.str());
         }
@@ -11507,8 +11507,10 @@ inline void BraceScriptManager::InitBraceScript(Brace::BraceScript*& pBraceScrip
                                   new Brace::BraceApiFactory<CallbackHandlerExp>());
     } else {
         pBraceScript->RegisterApi(
-            "onmessage", "onmessage(msg[,pool_num])params($a:int,$b:int,...){...}; statement are executed within a coroutine of the same script (wait must be called periodically). this statement defines a function and should be used in the global scope",
+            "on_message", "on_message(msg[,pool_num])params($a:int,$b:int,...){...}; statement are executed within a coroutine of the same script (wait must be called periodically). this statement defines a function and should be used in the global scope",
             new Brace::BraceApiFactory<MessageHandlerExp>());
+        pBraceScript->RegisterApi("onmessage", "Compatibility alias for on_message",
+                                  new Brace::BraceApiFactory<MessageHandlerExp>());
         pBraceScript->RegisterApi("clear_messages", "clear_messages() api",
                                   new Brace::BraceApiFactory<ClearMessagesExp>());
     }

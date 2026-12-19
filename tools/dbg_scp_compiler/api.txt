@@ -58,7 +58,7 @@ defexternapi(GetMemoryFlag,int,noparams,[int,int]){
 };
 defexternapi(SetWatchPoint,void,noparams,[int,int,int,int,int]);
 defexternapi(GetWatchPoint,int,noparams,[int,int,int,int]){
-	minparamnum(0);
+    minparamnum(-1);
 };
 defexternapi(FormatMemory,string,noparams,[int,int,int,int]){
 	minparamnum(2);
