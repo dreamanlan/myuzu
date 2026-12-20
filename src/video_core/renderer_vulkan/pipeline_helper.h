@@ -8,6 +8,7 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+#include <vector>
 
 #include <boost/container/small_vector.hpp>
 
@@ -422,7 +423,8 @@ inline void PushImageDescriptorsPooled(TextureCache& texture_cache,
                                        const Device& device, int stage,
                                        const Shader::Info& info, RescalingPushConstant& rescaling,
                                        const VideoCommon::SamplerId*& samplers,
-                                       const VideoCommon::ImageViewInOut*& views) {
+                                       const VideoCommon::ImageViewInOut*& views,
+                                       std::vector<SceneSampledImage>* scene_samples) {
     // Group textures by type, depth, and multisample for pool updates
     using TextureGroupKey = std::tuple<Shader::TextureType, bool, bool>;
     std::map<TextureGroupKey, std::vector<VkImageView>> texture_pools;
@@ -456,6 +458,11 @@ inline void PushImageDescriptorsPooled(TextureCache& texture_cache,
                                                 !image_view.SupportsAnisotropy()};
                 unique_samplers[sampler_info] = use_fallback_sampler ?
                     sampler.HandleWithDefaultAnisotropy() : sampler.Handle();
+            }
+            if (scene_samples) {
+                const auto descriptor = static_cast<u32>(&desc - info.texture_descriptors.data());
+                scene_samples->push_back(image_view.DescribeSceneSample(
+                    desc.type, vk_image_view, unique_samplers.at(sampler_info), descriptor, index));
             }
         }
     }
@@ -500,7 +507,8 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                                  const Device& device, int stage,
                                  const Shader::Info& info, RescalingPushConstant& rescaling,
                                  const VideoCommon::SamplerId*& samplers,
-                                 const VideoCommon::ImageViewInOut*& views) {
+                                 const VideoCommon::ImageViewInOut*& views,
+                                 std::vector<SceneSampledImage>* scene_samples = nullptr) {
     const u32 num_texture_buffers = Shader::NumDescriptors(info.texture_buffer_descriptors);
     const u32 num_image_buffers = Shader::NumDescriptors(info.image_buffer_descriptors);
     views += num_texture_buffers;
@@ -517,7 +525,7 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
     if (use_pooled) {
         // Use dedicated Pooled mode function
         PushImageDescriptorsPooled(texture_cache, guest_descriptor_queue, device, stage, info,
-                                  rescaling, samplers, views);
+                                  rescaling, samplers, views, scene_samples);
         return;
     }
 
@@ -565,6 +573,11 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                     unique_samplers[sampler_info] = use_fallback_sampler ?
                         sampler.HandleWithDefaultAnisotropy() : sampler.Handle();
                 }
+                if (scene_samples) {
+                    const auto descriptor = static_cast<u32>(&desc - info.texture_descriptors.data());
+                    scene_samples->push_back(image_view.DescribeSceneSample(
+                        desc.type, vk_image_view, unique_samplers.at(sampler_info), descriptor, index));
+                }
             }
             binding++;
         }
@@ -587,6 +600,11 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 const VkSampler vk_sampler{use_fallback_sampler ? sampler.HandleWithDefaultAnisotropy()
                                                                 : sampler.Handle()};
                 guest_descriptor_queue.AddSampledImage(stage, binding, vk_image_view, vk_sampler);
+                if (scene_samples) {
+                    const auto descriptor = static_cast<u32>(&desc - info.texture_descriptors.data());
+                    scene_samples->push_back(image_view.DescribeSceneSample(
+                        desc.type, vk_image_view, vk_sampler, descriptor, index));
+                }
                 rescaling.PushTexture(texture_cache.IsRescaling(image_view));
             }
             binding++;

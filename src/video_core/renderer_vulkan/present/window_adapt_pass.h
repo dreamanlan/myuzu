@@ -4,8 +4,9 @@
 #pragma once
 
 #include <list>
+#include <vector>
 
-#include "common/math_util.h"
+#include "video_core/renderer_vulkan/present/present_push_constants.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Layout {
@@ -13,6 +14,7 @@ struct FramebufferLayout;
 }
 
 namespace Tegra {
+enum class BlendMode;
 struct FramebufferConfig;
 }
 
@@ -21,8 +23,17 @@ namespace Vulkan {
 class Device;
 struct Frame;
 class Layer;
+class MemoryAllocator;
 class Scheduler;
 class RasterizerVulkan;
+struct PresentLayerSource;
+
+struct PresentDrawInfo {
+    PresentPushConstants push_constants;
+    VkDescriptorSet descriptor_set;
+    VkPipeline pipeline;
+    Tegra::BlendMode blending;
+};
 
 class WindowAdaptPass final {
 public:
@@ -32,7 +43,13 @@ public:
 
     void Draw(RasterizerVulkan& rasterizer, Scheduler& scheduler, size_t image_index,
               std::list<Layer>& layers, std::span<const Tegra::FramebufferConfig> configs,
-              const Layout::FramebufferLayout& layout, Frame* dst);
+              const Layout::FramebufferLayout& layout, Frame* dst, bool mark_screenshot,
+              std::span<PresentLayerSource> diagnostics,
+              std::vector<PresentDrawInfo>* diagnostic_draws);
+    void CaptureDiagnosticProbes(MemoryAllocator& allocator, Scheduler& scheduler,
+                                 std::span<const PresentDrawInfo> draws, const Frame& fixed_color,
+                                 const Frame& known_texture, VkBuffer fixed_readback,
+                                 VkBuffer texture_readback);
 
     VkDescriptorSetLayout GetDescriptorSetLayout();
     VkRenderPass GetRenderPass();

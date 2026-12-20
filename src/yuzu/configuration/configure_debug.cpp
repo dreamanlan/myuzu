@@ -27,6 +27,8 @@ ConfigureDebug::ConfigureDebug(const Core::System& system_, QWidget* parent)
 
     connect(ui->toggle_gdbstub, &QCheckBox::toggled,
             [&]() { ui->gdbport_spinbox->setEnabled(ui->toggle_gdbstub->isChecked()); });
+    connect(ui->toggle_local_dsl, &QCheckBox::toggled, ui->local_dsl_port_spinbox,
+            &QSpinBox::setEnabled);
 }
 
 ConfigureDebug::~ConfigureDebug() = default;
@@ -36,6 +38,10 @@ void ConfigureDebug::SetConfiguration() {
     ui->toggle_gdbstub->setChecked(Settings::values.use_gdbstub.GetValue());
     ui->gdbport_spinbox->setEnabled(Settings::values.use_gdbstub.GetValue());
     ui->gdbport_spinbox->setValue(Settings::values.gdbstub_port.GetValue());
+    const bool local_dsl_enabled = UISettings::values.enable_local_dsl.GetValue();
+    ui->toggle_local_dsl->setChecked(local_dsl_enabled);
+    ui->local_dsl_port_spinbox->setEnabled(local_dsl_enabled);
+    ui->local_dsl_port_spinbox->setValue(UISettings::values.local_dsl_port.GetValue());
     ui->toggle_console->setEnabled(runtime_lock);
     ui->toggle_console->setChecked(UISettings::values.show_console.GetValue());
     ui->log_filter_edit->setText(QString::fromStdString(Settings::values.log_filter.GetValue()));
@@ -87,6 +93,8 @@ void ConfigureDebug::SetConfiguration() {
 void ConfigureDebug::ApplyConfiguration() {
     Settings::values.use_gdbstub = ui->toggle_gdbstub->isChecked();
     Settings::values.gdbstub_port = ui->gdbport_spinbox->value();
+    UISettings::values.enable_local_dsl = ui->toggle_local_dsl->isChecked();
+    UISettings::values.local_dsl_port = static_cast<u16>(ui->local_dsl_port_spinbox->value());
     UISettings::values.show_console = ui->toggle_console->isChecked();
     Settings::values.log_filter = ui->log_filter_edit->text().toStdString();
     Settings::values.program_args = ui->homebrew_args_edit->text().toStdString();

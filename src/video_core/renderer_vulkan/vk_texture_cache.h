@@ -3,11 +3,14 @@
 
 #pragma once
 
+#include <bitset>
+#include <list>
 #include <span>
 
 #include "video_core/texture_cache/texture_cache_base.h"
 
 #include "shader_recompiler/shader_info.h"
+#include "video_core/renderer_vulkan/present/layer.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image_view_base.h"
@@ -45,6 +48,7 @@ public:
                                  RenderPassCache& render_pass_cache_,
                                  DescriptorPool& descriptor_pool,
                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
+    ~TextureCacheRuntime();
 
     void Finish();
 
@@ -118,12 +122,16 @@ public:
     const Settings::ResolutionScalingInfo& resolution;
     std::array<std::vector<VkFormat>, VideoCore::Surface::MaxPixelFormat> view_formats;
 
-    // Temporary framebuffers from CopyImage blit fallback paths.
-    // Destroyed in TickFrame after WaitWorker ensures vkQueueSubmit has completed.
-    std::vector<Framebuffer> pending_framebuffers;
-
     static constexpr size_t indexing_slots = 8 * sizeof(size_t);
     std::array<vk::Buffer, indexing_slots> buffers{};
+
+private:
+    struct PendingCopyBlit;
+    std::list<PendingCopyBlit> pending_copy_blits;
+#ifdef __APPLE__
+    std::array<std::bitset<VideoCore::Surface::MaxPixelFormat>, VideoCore::Surface::MaxPixelFormat>
+        logged_blit_fallbacks{};
+#endif
 };
 
 class Image : public VideoCommon::ImageBase {
@@ -156,7 +164,11 @@ public:
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
     [[nodiscard]] VkImage Handle() const noexcept {
-        return *(this->*current_image);
+        return *BackingImage();
+    }
+
+    [[nodiscard]] const vk::Image& BackingImage() const noexcept {
+        return this->*current_image;
     }
 
     [[nodiscard]] VkImageAspectFlags AspectMask() const noexcept {
@@ -242,6 +254,18 @@ public:
         return image_handle;
     }
 
+    [[nodiscard]] const Image* GetBackingImage() const noexcept {
+        return slot_images ? &(*slot_images)[image_id] : nullptr;
+    }
+
+    [[nodiscard]] VkFormat ViewFormat() const noexcept {
+        return view_format;
+    }
+
+    [[nodiscard]] SceneSampledImage DescribeSceneSample(Shader::TextureType texture_type,
+                                                      VkImageView view, VkSampler sampler,
+                                                      u32 descriptor, u32 element) const;
+
     [[nodiscard]] VkImageView RenderTarget() const noexcept {
         return render_target;
     }
@@ -277,6 +301,8 @@ private:
     vk::ImageView color_view;
     vk::Image null_image;
     VkImage image_handle = VK_NULL_HANDLE;
+    VkFormat view_format = VK_FORMAT_UNDEFINED;
+    VkImageAspectFlags view_aspect{};
     VkImageView render_target = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     u32 buffer_size = 0;
@@ -357,6 +383,10 @@ public:
         return image_ranges;
     }
 
+    [[nodiscard]] std::span<const SceneColorAttachment> ColorAttachments() const noexcept {
+        return {color_attachments.data(), num_color_buffers};
+    }
+
     [[nodiscard]] bool HasAspectColorBit(size_t index) const noexcept {
         return (image_ranges.at(rt_map[index]).aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
     }
@@ -382,6 +412,7 @@ private:
     u32 num_images = 0;
     std::array<VkImage, 9> images{};
     std::array<VkImageSubresourceRange, 9> image_ranges{};
+    std::array<SceneColorAttachment, NUM_RT> color_attachments{};
     std::array<size_t, NUM_RT> rt_map{};
     bool has_depth{};
     bool has_stencil{};

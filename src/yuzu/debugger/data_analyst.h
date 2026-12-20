@@ -33,6 +33,7 @@ namespace InputCommon {
 }
 class GRenderWindow;
 class GMainWindow;
+class LocalDslServer;
 
 //class BraceApiProvider;
 class DataAnalystWidget : public QDockWidget {
@@ -83,6 +84,7 @@ public:
     void InitCmdDocs();
     void ShowHelp(const std::string& filter)const;
     void AddLog(const std::string& info);
+    void StopLocalDslServer();
     void Reset();
     void EnableSniffer();
     void DisableSniffer();
@@ -137,6 +139,7 @@ private:
     void ShowMotionParam(int index);
     void ShowInputState();
     void SaveResultList(const std::string& file_path) const;
+    void SaveScreenshot();
     void StartGame();
     void PauseGame();
     void StopGame();
@@ -146,6 +149,7 @@ private:
     Core::System& system;
     std::shared_ptr<InputCommon::InputSubsystem> inputSubSystem;
     QTimer updateTimer;
+    std::unique_ptr<LocalDslServer> localDslServer;
     GMainWindow* mainWindow;
     GRenderWindow* renderWindow;
     QImage screenImage;

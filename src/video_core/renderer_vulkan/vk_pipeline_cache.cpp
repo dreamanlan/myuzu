@@ -578,10 +578,18 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     }
 }
 
-void PipelineCache::DumpInfo(std::ostream& os)const {
-    for (auto&& pair : graphics_cache) {
-        pair.second->DumpInfo(os, pair.first);
-        os << std::endl;
+void PipelineCache::DumpInfo(std::ostream& os) const {
+    for (const auto& [key, pipeline] : graphics_cache) {
+        if (pipeline) {
+            pipeline->DumpInfo(os);
+            os << std::endl;
+        }
+    }
+    for (const auto& [key, vtg_set] : vtg_compute_cache) {
+        if (vtg_set && vtg_set->passthrough_pipeline) {
+            vtg_set->passthrough_pipeline->DumpInfo(os);
+            os << std::endl;
+        }
     }
     for (auto&& pair : compute_cache) {
         pair.second->DumpInfo(os, pair.first);
@@ -589,38 +597,59 @@ void PipelineCache::DumpInfo(std::ostream& os)const {
     }
 }
 
-int PipelineCache::ReplaceShader(uint64_t hash, Shader::Stage stage, const std::vector<uint32_t>& code) {
-    int ct = 0;
+PipelineCache::ShaderReplacementResult PipelineCache::ReplaceShader(
+    uint64_t hash, Shader::Stage stage, const std::vector<uint32_t>& code) {
+    ShaderReplacementResult result;
     if (stage == Shader::Stage::Compute) {
-        for (auto&& pair : compute_cache) {
-            auto&& key = pair.first;
-            auto&& pipeline = pair.second;
+        for (auto&& [key, pipeline] : compute_cache) {
             if (key.unique_hash == hash) {
                 pipeline->ReplaceShader(code, key);
-                ++ct;
+                ++result.replaced;
             }
         }
-    }
-    else {
-        for (auto&& pair : graphics_cache) {
-            auto&& key = pair.first;
-            auto&& pipeline = pair.second;
-            if (key.unique_hashes[static_cast<int>(stage) + 1] == hash) {
-                pipeline->ReplaceShader(stage, code, key);
-                ++ct;
+    } else {
+        if (stage != Shader::Stage::VertexB && stage != Shader::Stage::Fragment) {
+            LOG_WARNING(Render_Vulkan, "Unsupported graphics shader replacement stage {}",
+                        static_cast<u32>(stage));
+            return result;
+        }
+        if (code.empty()) {
+            LOG_WARNING(Render_Vulkan, "Empty graphics shader replacement for shader {:016x}", hash);
+            return result;
+        }
+        const size_t hash_index = static_cast<size_t>(stage) + 1;
+        for (auto&& [key, pipeline] : graphics_cache) {
+            if (!pipeline || key.unique_hashes[hash_index] != hash) {
+                continue;
+            }
+            if (pipeline->ReplaceShader(stage, code)) {
+                ++result.replaced;
+            } else {
+                ++result.rejected;
             }
         }
+        for (auto&& [key, vtg_set] : vtg_compute_cache) {
+            if (!vtg_set || !vtg_set->passthrough_pipeline || key.unique_hashes[hash_index] != hash) {
+                continue;
+            }
+            if (stage == Shader::Stage::VertexB) {
+                ++result.vtg_vertex_unchanged;
+                continue;
+            }
+            if (vtg_set->passthrough_pipeline->ReplaceShader(Shader::Stage::Fragment, code)) {
+                ++result.replaced;
+                ++result.vtg_fragment_replaced;
+            } else {
+                ++result.rejected;
+            }
+        }
+        if (result.rejected != 0) {
+            return result;
+        }
     }
-    auto&& it = replace_shaders.find(hash);
-    if (it == replace_shaders.end()) {
-        std::unordered_map<Shader::Stage, std::vector<uint32_t>> stage_shaders{};
-        stage_shaders[stage] = code;
-        replace_shaders.insert(std::make_pair(hash, std::move(stage_shaders)));
-    }
-    else {
-        it->second[stage] = code;
-    }
-    return ct;
+    replace_shaders[hash][stage] = code;
+    result.cached = true;
+    return result;
 }
 
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
@@ -730,6 +759,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     }
     std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
     std::array<vk::ShaderModule, Maxwell::MaxShaderStage> modules;
+    std::array<std::vector<u32>, Maxwell::MaxShaderStage> replacements;
 
     const Shader::IR::Program* previous_stage{};
     Shader::Backend::Bindings binding;
@@ -808,11 +838,11 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             infos[stage_index] = nullptr;
             continue;
         }
-        auto&& it = replace_shaders.find(key.unique_hashes[index]);
+        const auto it = replace_shaders.find(key.unique_hashes[index]);
         if (it != replace_shaders.end()) {
-            auto&& it2 = it->second.find(Shader::StageFromIndex(stage_index));
-            if (it2 != it->second.end()) {
-                code = it2->second;
+            const auto replacement = it->second.find(Shader::StageFromIndex(stage_index));
+            if (replacement != it->second.end()) {
+                replacements[stage_index] = replacement->second;
             }
         }
         modules[stage_index] = BuildShader(device, code);
@@ -826,7 +856,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     return std::make_unique<GraphicsPipeline>(
         scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, &shader_notify, device,
         descriptor_pool, guest_descriptor_queue, thread_worker, statistics, render_pass_cache, key,
-        std::move(modules), infos);
+        std::move(modules), infos, std::move(replacements));
 
 } catch (const Shader::Exception& exception) {
     auto hash = key.Hash();
@@ -837,9 +867,6 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         }
         Shader::Environment& env{*envs[env_index]};
         ++env_index;
-
-        const u32 cfg_offset{static_cast<u32>(env.StartAddress() + sizeof(Shader::ProgramHeader))};
-        Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
         env.Dump(hash, key.unique_hashes[index]);
     }
     std::stringstream ss;
@@ -1154,6 +1181,7 @@ VtgPipelineSet* PipelineCache::GetVtgPipelineSet(const GraphicsPipelineCacheKey&
         // Only VS (passthrough) and FS are needed.
         std::array<vk::ShaderModule, Maxwell::MaxShaderStage> pt_modules{};
         std::array<const Shader::Info*, Maxwell::MaxShaderStage> pt_infos{};
+        std::array<std::vector<u32>, Maxwell::MaxShaderStage> pt_replacements;
 
         // VS at stage index 0 (VertexB - 1 = 0)
         pt_modules[0] = std::move(pt_spv);
@@ -1174,6 +1202,13 @@ VtgPipelineSet* PipelineCache::GetVtgPipelineSet(const GraphicsPipelineCacheKey&
             VideoCommon::DumpSpirvShader(key.Hash(),
                 key.unique_hashes[fs_index], Shader::Stage::Fragment, fs_code, "PT_FS");
             const u32 fs_stage_index = fs_index - 1; // Fragment stage index = 4
+            if (const auto overrides = replace_shaders.find(key.unique_hashes[fs_index]);
+                overrides != replace_shaders.end()) {
+                if (const auto replacement = overrides->second.find(Shader::Stage::Fragment);
+                    replacement != overrides->second.end()) {
+                    pt_replacements[fs_stage_index] = replacement->second;
+                }
+            }
             pt_modules[fs_stage_index] = BuildShader(device, fs_code);
             {
                 const auto name{fmt::format("VTG-Passthrough-FS {:016x}",
@@ -1183,15 +1218,10 @@ VtgPipelineSet* PipelineCache::GetVtgPipelineSet(const GraphicsPipelineCacheKey&
             pt_infos[fs_stage_index] = &fs_program.info;
         }
 
-        auto passthrough_pipeline = std::make_unique<GraphicsPipeline>(
+        vtg_set->passthrough_pipeline = std::make_unique<GraphicsPipeline>(
             scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, &shader_notify,
             device, descriptor_pool, guest_descriptor_queue, nullptr, nullptr,
-            render_pass_cache, pt_key, std::move(pt_modules), pt_infos);
-
-        vtg_set->passthrough_pipeline = passthrough_pipeline.get();
-
-        // Store the passthrough pipeline in the graphics cache so it stays alive.
-        graphics_cache.emplace(pt_key, std::move(passthrough_pipeline));
+            render_pass_cache, pt_key, std::move(pt_modules), pt_infos, std::move(pt_replacements));
 
         LOG_INFO(Render_Vulkan, "Passthrough pipeline created for VTG-as-Compute");
     } catch (const std::exception& e) {

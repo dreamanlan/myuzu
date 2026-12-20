@@ -132,6 +132,10 @@ struct Values {
     // logging
     Setting<bool> show_console{linkage, false, "showConsole", Category::Ui};
 
+    // Local DSL
+    Setting<bool> enable_local_dsl{linkage, true, "enable_local_dsl", Category::Ui};
+    Setting<u16, true> local_dsl_port{linkage, 6544, 1024, 65535, "local_dsl_port", Category::Ui};
+
     // Screenshots
     Setting<bool> enable_screenshot_save_as{linkage, true, "enable_screenshot_save_as",
                                             Category::Screenshots};

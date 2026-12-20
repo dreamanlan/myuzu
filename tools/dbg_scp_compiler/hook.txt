@@ -230,6 +230,7 @@ hook("RasterizerVulkan::PrepareDraw")
 		};
 	};
 };
+/*
 hook("RasterizerVulkan::Draw::VTG")
 {
 	onenter{
@@ -246,6 +247,7 @@ hook("RasterizerVulkan::Draw::VTG")
 		};
 	};
 };
+*/
 hook("Vulkan::GraphicsPipeline::UpdateDescriptorSet")
 {
 	onenter{
@@ -516,6 +518,7 @@ struct(ImageInfo){
 	padding1 : int8;
 	padding2 : int8;
 };
+/*
 hook("DbgScpExportBCnTexture")
 {
 	onenter{
@@ -566,6 +569,7 @@ hook("DbgScpExportBCnTexture")
 		ptrset(argv(0),1,1);
 	};
 };
+*/
 hook("BCnDecoderPass::Decode::SwizzleParameter")
 {
 	onenter{

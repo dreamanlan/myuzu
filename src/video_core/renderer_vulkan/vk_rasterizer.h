@@ -140,7 +140,8 @@ public:
 
     std::optional<FramebufferTextureInfo> AccelerateDisplay(const Tegra::FramebufferConfig& config,
                                                             VAddr framebuffer_addr,
-                                                            u32 pixel_stride);
+                                                            u32 pixel_stride,
+                                                            bool inspect_source = false);
 
 private:
     static constexpr size_t MAX_TEXTURES = 192;

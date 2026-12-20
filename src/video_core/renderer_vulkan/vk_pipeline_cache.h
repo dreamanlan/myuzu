@@ -123,7 +123,16 @@ public:
 
     void DumpInfo(std::ostream& os)const;
 
-    int ReplaceShader(uint64_t hash, Shader::Stage stage, const std::vector<uint32_t>& code);
+    struct ShaderReplacementResult {
+        int replaced{};
+        int rejected{};
+        int vtg_fragment_replaced{};
+        int vtg_vertex_unchanged{};
+        bool cached{};
+    };
+
+    ShaderReplacementResult ReplaceShader(uint64_t hash, Shader::Stage stage,
+                                          const std::vector<uint32_t>& code);
 
 private:
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();

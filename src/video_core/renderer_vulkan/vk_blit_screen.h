@@ -5,6 +5,7 @@
 
 #include <list>
 #include <memory>
+#include <vector>
 
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
@@ -35,6 +36,7 @@ class PresentManager;
 class WindowAdaptPass;
 
 struct Frame;
+struct PresentDrawInfo;
 
 struct FramebufferTextureInfo {
     VkImage image{};
@@ -43,6 +45,7 @@ struct FramebufferTextureInfo {
     u32 height{};
     u32 scaled_width{};
     u32 scaled_height{};
+    PresentImageSource diagnostic_source{};
 };
 
 class BlitScreen {
@@ -55,7 +58,14 @@ public:
     void DrawToFrame(RasterizerVulkan& rasterizer, Frame* frame,
                      std::span<const Tegra::FramebufferConfig> framebuffers,
                      const Layout::FramebufferLayout& layout, size_t current_swapchain_image_count,
-                     VkFormat current_swapchain_view_format);
+                     VkFormat current_swapchain_view_format, bool mark_screenshot = false,
+                     std::span<PresentLayerSource> diagnostics = {},
+                     std::vector<PresentDrawInfo>* diagnostic_draws = nullptr);
+
+    Frame CreateDiagnosticFrame(const Frame& reference, VkFormat view_format);
+    void CaptureDiagnosticProbes(std::span<const PresentDrawInfo> draws, const Frame& fixed_color,
+                                 const Frame& known_texture, VkBuffer fixed_readback,
+                                 VkBuffer texture_readback);
 
     [[nodiscard]] vk::Framebuffer CreateFramebuffer(const Layout::FramebufferLayout& layout,
                                                     VkImageView image_view,

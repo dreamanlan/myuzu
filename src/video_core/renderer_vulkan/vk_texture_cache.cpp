@@ -967,6 +967,20 @@ void BlitScale(Scheduler& scheduler, VkImage src_image, VkImage dst_image, const
 }
 } // Anonymous namespace
 
+struct TextureCacheRuntime::PendingCopyBlit {
+    PendingCopyBlit(TextureCacheRuntime& runtime, Image& src, Image& dst,
+                    const VideoCommon::ImageViewInfo& src_info,
+                    const VideoCommon::ImageViewInfo& dst_info, VkExtent2D dst_extent)
+        : tick{runtime.scheduler.CurrentTick()}, src_view{runtime, src_info, ImageId{}, src},
+          dst_view{runtime, dst_info, ImageId{}, dst},
+          framebuffer{runtime, &dst_view, nullptr, dst_extent, false} {}
+
+    u64 tick;
+    ImageView src_view;
+    ImageView dst_view;
+    Framebuffer framebuffer;
+};
+
 TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& scheduler_,
                                          MemoryAllocator& memory_allocator_,
                                          StagingBufferPool& staging_buffer_pool_,
@@ -1028,6 +1042,8 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
         }
     }
 }
+
+TextureCacheRuntime::~TextureCacheRuntime() = default;
 
 bool TextureCacheRuntime::HasBrokenTextureViewFormats() const noexcept {
 #if __APPLE__
@@ -1511,18 +1527,17 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                 src_view_info.range.base.layer = copy.src_subresource.base_layer;
                 src_view_info.range.extent.levels = 1;
                 src_view_info.range.extent.layers = 1;
-                ImageView src_view(*this, src_view_info, ImageId{}, src);
 
                 VideoCommon::ImageViewInfo dst_view_info(VideoCommon::ImageViewType::e2D, dst_format);
                 dst_view_info.range.base.level = copy.dst_subresource.base_level;
                 dst_view_info.range.base.layer = copy.dst_subresource.base_layer;
                 dst_view_info.range.extent.levels = 1;
                 dst_view_info.range.extent.layers = 1;
-                ImageView dst_view(*this, dst_view_info, ImageId{}, dst);
 
                 const u32 dst_width = std::max(1u, dst.info.size.width >> copy.dst_subresource.base_level);
                 const u32 dst_height = std::max(1u, dst.info.size.height >> copy.dst_subresource.base_level);
-                Framebuffer dst_fb(*this, &dst_view, nullptr, VkExtent2D{dst_width, dst_height}, false);
+                auto& blit = pending_copy_blits.emplace_back(
+                    *this, src, dst, src_view_info, dst_view_info, VkExtent2D{dst_width, dst_height});
 
                 const Region2D src_region{
                     .start = {copy.src_offset.x, copy.src_offset.y},
@@ -1534,18 +1549,14 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                 };
 
                 if (is_depth_conversion) {
-                    blit_image_helper.BlitDepthStencil(&dst_fb, src_view.DepthView(),
-                                                       src_view.StencilView(),
-                                                       dst_region, src_region,
-                                                       Tegra::Engines::Fermi2D::Filter::Point,
-                                                       Tegra::Engines::Fermi2D::Operation::SrcCopy);
+                    blit_image_helper.BlitDepthStencil(
+                        &blit.framebuffer, blit.src_view.DepthView(), blit.src_view.StencilView(),
+                        dst_region, src_region, Fermi2D::Filter::Point, Fermi2D::Operation::SrcCopy);
                 } else {
-                    blit_image_helper.BlitColor(&dst_fb, src_view.Handle(Shader::TextureType::Color2D),
-                                                dst_region, src_region,
-                                                Tegra::Engines::Fermi2D::Filter::Point,
-                                                Tegra::Engines::Fermi2D::Operation::SrcCopy);
+                    blit_image_helper.BlitColor(
+                        &blit.framebuffer, blit.src_view.Handle(Shader::TextureType::Color2D),
+                        dst_region, src_region, Fermi2D::Filter::Point, Fermi2D::Operation::SrcCopy);
                 }
-                pending_framebuffers.emplace_back(std::move(dst_fb));
             }
             return;
         }
@@ -1581,27 +1592,33 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
         if (skip) {
             return;
         }
-        // Fallback to blit for incompatible formats instead of risking vkCmdCopyImage failure
-        LOG_WARNING(Render_Vulkan, "Image copy on Apple, format mismatch: {} -> {}, using blit fallback",
-                    static_cast<u32>(src_fmt), static_cast<u32>(dst_fmt));
+        // Fallback to blit for incompatible formats instead of risking vkCmdCopyImage failure.
+        const auto src_index = static_cast<u32>(src_fmt);
+        const auto dst_index = static_cast<u32>(dst_fmt);
+        auto& logged_dsts = logged_blit_fallbacks[src_index];
+        if (!logged_dsts.test(dst_index)) {
+            logged_dsts.set(dst_index);
+            LOG_WARNING(Render_Vulkan,
+                        "Image copy on Apple, format mismatch: {} -> {}, using blit fallback",
+                        src_index, dst_index);
+        }
         for (const auto& copy : copies) {
             VideoCommon::ImageViewInfo src_view_info(VideoCommon::ImageViewType::e2D, src_format);
             src_view_info.range.base.level = copy.src_subresource.base_level;
             src_view_info.range.base.layer = copy.src_subresource.base_layer;
             src_view_info.range.extent.levels = 1;
             src_view_info.range.extent.layers = 1;
-            ImageView src_view(*this, src_view_info, ImageId{}, src);
 
             VideoCommon::ImageViewInfo dst_view_info(VideoCommon::ImageViewType::e2D, dst_format);
             dst_view_info.range.base.level = copy.dst_subresource.base_level;
             dst_view_info.range.base.layer = copy.dst_subresource.base_layer;
             dst_view_info.range.extent.levels = 1;
             dst_view_info.range.extent.layers = 1;
-            ImageView dst_view(*this, dst_view_info, ImageId{}, dst);
 
             const u32 dst_width = std::max(1u, dst.info.size.width >> copy.dst_subresource.base_level);
             const u32 dst_height = std::max(1u, dst.info.size.height >> copy.dst_subresource.base_level);
-            Framebuffer dst_fb(*this, &dst_view, nullptr, VkExtent2D{dst_width, dst_height}, false);
+            auto& blit = pending_copy_blits.emplace_back(
+                *this, src, dst, src_view_info, dst_view_info, VkExtent2D{dst_width, dst_height});
 
             const Region2D src_region{
                 .start = {copy.src_offset.x, copy.src_offset.y},
@@ -1614,11 +1631,9 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                         copy.dst_offset.y + static_cast<s32>(copy.extent.height)},
             };
 
-            blit_image_helper.BlitColor(&dst_fb, src_view.Handle(Shader::TextureType::Color2D),
-                                        dst_region, src_region,
-                                        Tegra::Engines::Fermi2D::Filter::Point,
-                                        Tegra::Engines::Fermi2D::Operation::SrcCopy);
-            pending_framebuffers.emplace_back(std::move(dst_fb));
+            blit_image_helper.BlitColor(
+                &blit.framebuffer, blit.src_view.Handle(Shader::TextureType::Color2D), dst_region,
+                src_region, Fermi2D::Filter::Point, Fermi2D::Operation::SrcCopy);
         }
         return;
     }
@@ -1734,7 +1749,13 @@ bool TextureCacheRuntime::CanReportMemoryUsage() const {
 }
 
 void TextureCacheRuntime::TickFrame() {
-    pending_framebuffers.clear();
+    if (pending_copy_blits.empty()) {
+        return;
+    }
+    scheduler.GetMasterSemaphore().Refresh();
+    while (!pending_copy_blits.empty() && scheduler.IsFree(pending_copy_blits.front().tick)) {
+        pending_copy_blits.pop_front();
+    }
 }
 
 Image::Image(TextureCacheRuntime& runtime_, const ImageInfo& info_, GPUVAddr gpu_addr_,
@@ -2106,6 +2127,8 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
         }
     }
     const auto format_info = MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format);
+    view_format = format_info.format;
+    view_aspect = aspect_mask;
     VkImageUsageFlags usage = image.UsageFlags();
     if (!format_info.storage) {
         usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
@@ -2200,6 +2223,56 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::NullImageV
 }
 
 ImageView::~ImageView() = default;
+
+SceneSampledImage ImageView::DescribeSceneSample(Shader::TextureType texture_type,
+                                               VkImageView view, VkSampler sampler,
+                                               u32 descriptor, u32 element) const {
+    SceneSampledImage sample{
+        .address = gpu_addr,
+        .image = image_handle,
+        .view = view,
+        .sampler = sampler,
+        .descriptor = descriptor,
+        .element = element,
+        .texture_type = static_cast<u32>(texture_type),
+    };
+    if (!view) {
+        return sample;
+    }
+    if (null_image) {
+        sample.storage_format = null_image.Format();
+        sample.view_format = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+        sample.range = MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, range);
+        return sample;
+    }
+    sample.view_format = view_format;
+    sample.range = MakeSubresourceRange(view_aspect, range);
+    if (const auto* image = GetBackingImage(); image && image->Handle() == image_handle) {
+        const auto& backing = image->BackingImage();
+        const auto extent = backing.Extent();
+        sample.storage_format = backing.Format();
+        sample.extent = {std::max(1U, extent.width >> sample.range.baseMipLevel),
+                         std::max(1U, extent.height >> sample.range.baseMipLevel)};
+        sample.can_download = texture_type == Shader::TextureType::Color2D &&
+                              image->info.type == VideoCommon::ImageType::e2D &&
+                              Samples() == VK_SAMPLE_COUNT_1_BIT &&
+                              sample.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                              sample.range.levelCount == 1 &&
+                              (backing.UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    }
+    switch (texture_type) {
+    case Shader::TextureType::Color1D:
+    case Shader::TextureType::Color2D:
+        sample.range.layerCount = 1;
+        break;
+    case Shader::TextureType::ColorCube:
+        sample.range.layerCount = 6;
+        break;
+    default:
+        break;
+    }
+    return sample;
+}
 
 VkImageView ImageView::DepthView() {
     if (!image_handle) {
@@ -2411,7 +2484,28 @@ void Framebuffer::CreateFramebuffer(TextureCacheRuntime& runtime,
         renderpass_key.color_formats[index] = color_buffer->format;
         num_layers = std::max(num_layers, color_buffer->range.extent.layers);
         images[num_images] = color_buffer->ImageHandle();
-        image_ranges[num_images] = MakeSubresourceRange(color_buffer);
+        const auto range = MakeSubresourceRange(color_buffer);
+        image_ranges[num_images] = range;
+        auto& attachment = color_attachments[num_images];
+        attachment.slot = static_cast<u32>(index);
+        attachment.address = color_buffer->GpuAddr();
+        auto& source = attachment.source;
+        source.image = images[num_images];
+        source.view_format = color_buffer->ViewFormat();
+        source.mip = range.baseMipLevel;
+        source.layer = range.baseArrayLayer;
+        if (const auto* image = color_buffer->GetBackingImage(); image &&
+            image->Handle() == source.image) {
+            const auto& backing = image->BackingImage();
+            const auto extent = backing.Extent();
+            source.storage_format = backing.Format();
+            source.extent = {std::max(1U, extent.width >> source.mip),
+                             std::max(1U, extent.height >> source.mip)};
+            source.can_download = image->info.type == VideoCommon::ImageType::e2D &&
+                                  color_buffer->Samples() == VK_SAMPLE_COUNT_1_BIT &&
+                                  range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                                  (backing.UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        }
         rt_map[index] = num_images;
         samples = color_buffer->Samples();
         ++num_images;

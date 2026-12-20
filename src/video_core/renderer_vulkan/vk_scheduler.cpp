@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2019 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -91,7 +92,8 @@ void Scheduler::DispatchWork() {
     AcquireNewChunk();
 }
 
-void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
+void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_hash,
+                                  std::span<const SceneSampledImage> samples) {
     const VkRenderPass renderpass = framebuffer->RenderPass();
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = framebuffer->RenderArea();
@@ -104,6 +106,9 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
         query_cache->NotifySegment(false);
     }
     EndRenderPass();
+    if (on_scene_sample && !samples.empty()) {
+        on_scene_sample(fragment_hash, samples);
+    }
     state.renderpass = renderpass;
     state.framebuffer = framebuffer_handle;
     state.render_area = render_area;
@@ -130,6 +135,13 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer) {
     num_renderpass_images = framebuffer->NumImages();
     renderpass_images = framebuffer->Images();
     renderpass_image_ranges = framebuffer->ImageRanges();
+    if (on_scene_pass_end) {
+        const auto attachments = framebuffer->ColorAttachments();
+        std::copy(attachments.begin(), attachments.end(), scene_attachments.begin());
+        num_scene_attachments = attachments.size();
+        scene_pass_samples = framebuffer->Samples();
+        scene_pass_has_depth = framebuffer->HasAspectDepthBit();
+    }
     if (query_cache) {
         query_cache->NotifySegment(true);
     }
@@ -340,6 +352,10 @@ void Scheduler::EndRenderPass() {
     });
     state.renderpass = nullptr;
     num_renderpass_images = 0;
+    if (on_scene_pass_end) {
+        on_scene_pass_end(state.render_area, scene_pass_samples, scene_pass_has_depth,
+                          {scene_attachments.data(), num_scene_attachments});
+    }
 }
 
 void Scheduler::AcquireNewChunk() {

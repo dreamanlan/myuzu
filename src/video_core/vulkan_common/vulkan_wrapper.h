@@ -626,24 +626,27 @@ public:
 
 class Image {
 public:
-    explicit Image(VkImage handle_, VkImageUsageFlags usage_, VkDevice owner_,
+    explicit Image(VkImage handle_, const VkImageCreateInfo& info, VkDevice owner_,
                    VmaAllocator allocator_, VmaAllocation allocation_,
                    const DeviceDispatch& dld_) noexcept
-        : handle{handle_}, usage{usage_}, owner{owner_}, allocator{allocator_},
-          allocation{allocation_}, dld{&dld_} {}
+        : handle{handle_}, usage{info.usage}, format{info.format}, extent{info.extent}, owner{owner_},
+          allocator{allocator_}, allocation{allocation_}, dld{&dld_} {}
     Image() = default;
 
     Image(const Image&) = delete;
     Image& operator=(const Image&) = delete;
 
     Image(Image&& rhs) noexcept
-        : handle{std::exchange(rhs.handle, nullptr)}, usage{rhs.usage}, owner{rhs.owner},
-          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld} {}
+        : handle{std::exchange(rhs.handle, nullptr)}, usage{rhs.usage}, format{rhs.format},
+          extent{rhs.extent}, owner{rhs.owner}, allocator{rhs.allocator},
+          allocation{rhs.allocation}, dld{rhs.dld} {}
 
     Image& operator=(Image&& rhs) noexcept {
         Release();
         handle = std::exchange(rhs.handle, nullptr);
         usage = rhs.usage;
+        format = rhs.format;
+        extent = rhs.extent;
         owner = rhs.owner;
         allocator = rhs.allocator;
         allocation = rhs.allocation;
@@ -673,12 +676,20 @@ public:
     [[nodiscard]] VkImageUsageFlags UsageFlags() const noexcept {
         return usage;
     }
+    [[nodiscard]] VkFormat Format() const noexcept {
+        return format;
+    }
+    [[nodiscard]] VkExtent3D Extent() const noexcept {
+        return extent;
+    }
 
 private:
     void Release() const noexcept;
 
     VkImage handle = nullptr;
     VkImageUsageFlags usage{};
+    VkFormat format{};
+    VkExtent3D extent{};
     VkDevice owner = nullptr;
     VmaAllocator allocator = nullptr;
     VmaAllocation allocation = nullptr;

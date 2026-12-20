@@ -139,6 +139,40 @@
               </layout>
              </widget>
             </item>
+            <item>
+             <widget class="QCheckBox" name="toggle_local_dsl">
+              <property name="text">
+               <string>Enable Local DSL Listener</string>
+              </property>
+              <property name="toolTip">
+               <string>Accepts commands from this computer only. Changes take effect after restarting yuzu.</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <layout class="QHBoxLayout" name="local_dsl_layout">
+              <item>
+               <widget class="QLabel" name="local_dsl_port_label">
+                <property name="text">
+                 <string>DSL port (restart required):</string>
+                </property>
+                <property name="buddy">
+                 <cstring>local_dsl_port_spinbox</cstring>
+                </property>
+               </widget>
+              </item>
+              <item>
+               <widget class="QSpinBox" name="local_dsl_port_spinbox">
+                <property name="minimum">
+                 <number>1024</number>
+                </property>
+                <property name="maximum">
+                 <number>65535</number>
+                </property>
+               </widget>
+              </item>
+             </layout>
+            </item>
            </layout>
           </widget>
          </item>

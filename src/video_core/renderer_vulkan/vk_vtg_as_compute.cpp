@@ -11,11 +11,15 @@
 
 #include "common/alignment.h"
 #include "common/logging/log.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_vtg_as_compute.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 
 namespace Vulkan {
+
+VtgPipelineSet::VtgPipelineSet() = default;
+VtgPipelineSet::~VtgPipelineSet() = default;
 
 VtgAsComputeContext::VtgAsComputeContext(const Device& device_,
                                          MemoryAllocator& memory_allocator_,

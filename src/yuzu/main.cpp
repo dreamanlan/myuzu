@@ -4530,6 +4530,10 @@ void GMainWindow::OnHomeMenu() {
 }
 
 void GMainWindow::OnCaptureScreenshot() {
+    CaptureScreenshot(true);
+}
+
+void GMainWindow::CaptureScreenshot([[maybe_unused]] bool allow_save_as_dialog) {
     if (emu_thread == nullptr || !emu_thread->IsRunning()) {
         return;
     }
@@ -4549,7 +4553,7 @@ void GMainWindow::OnCaptureScreenshot() {
     }
 
 #ifdef _WIN32
-    if (UISettings::values.enable_screenshot_save_as) {
+    if (allow_save_as_dialog && UISettings::values.enable_screenshot_save_as) {
         OnPauseGame();
         filename = QFileDialog::getSaveFileName(this, tr("Capture Screenshot"), filename,
                                                 tr("PNG Image (*.png)"));
@@ -4963,6 +4967,7 @@ void GMainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
 
+    dataAnalystWidget->StopLocalDslServer();
     UpdateUISettings();
     game_list->SaveInterfaceLayout();
     UISettings::SaveWindowState();

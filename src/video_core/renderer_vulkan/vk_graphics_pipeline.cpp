@@ -251,7 +251,8 @@ GraphicsPipeline::GraphicsPipeline(
     GuestDescriptorQueue& guest_descriptor_queue_, Common::ThreadWorker* worker_thread,
     PipelineStatistics* pipeline_statistics_, RenderPassCache& render_pass_cache_,
     const GraphicsPipelineCacheKey& key_, std::array<vk::ShaderModule, NUM_STAGES> stages,
-    const std::array<const Shader::Info*, NUM_STAGES>& infos)
+    const std::array<const Shader::Info*, NUM_STAGES>& infos,
+    std::array<std::vector<u32>, NUM_STAGES> replacements)
     : key{key_}, device{device_}, texture_cache{texture_cache_}, buffer_cache{buffer_cache_},
       render_pass_cache{render_pass_cache_}, pipeline_statistics{pipeline_statistics_},
       pipeline_cache{pipeline_cache_}, scheduler{scheduler_},
@@ -276,7 +277,10 @@ GraphicsPipeline::GraphicsPipeline(
         std::ranges::copy(info->constant_buffer_used_sizes, uniform_buffer_sizes[stage].begin());
         num_textures += Shader::NumDescriptors(info->texture_descriptors);
     }
-    auto func{[this, shader_notify, &descriptor_pool] {
+    configure_func = ConfigureFunc(spv_modules, stage_infos);
+    auto func{[this, shader_notify, &descriptor_pool, replacements = std::move(replacements)] {
+        std::array<std::span<const u32>, NUM_STAGES> replacement_code;
+        std::ranges::copy(replacements, replacement_code.begin());
         DescriptorLayoutBuilder builder{MakeBuilder(device, stage_infos)};
         uses_push_descriptor = builder.CanUsePushDescriptor();
         descriptor_set_layout = builder.CreateDescriptorSetLayout(uses_push_descriptor);
@@ -290,7 +294,10 @@ GraphicsPipeline::GraphicsPipeline(
 
         const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state))};
         Validate();
-        MakePipeline(render_pass);
+        if (std::ranges::all_of(replacement_code, &std::span<const u32>::empty) ||
+            !TryReplaceShaders(render_pass, replacement_code, false)) {
+            MakePipeline(render_pass);
+        }
 
         auto&& pThis = this;
         auto&& vshash = key.unique_hashes[static_cast<int>(Shader::Stage::VertexB) + 1];
@@ -316,8 +323,8 @@ GraphicsPipeline::GraphicsPipeline(
         }
 
         std::scoped_lock lock{build_mutex};
-        is_built = true;
-        build_condvar.notify_one();
+        is_built.store(true, std::memory_order::release);
+        build_condvar.notify_all();
         if (shader_notify) {
             shader_notify->MarkShaderComplete();
         }
@@ -327,51 +334,67 @@ GraphicsPipeline::GraphicsPipeline(
     } else {
         func();
     }
-    configure_func = ConfigureFunc(spv_modules, stage_infos);
 }
 
-void GraphicsPipeline::DumpInfo(std::ostream& os, const GraphicsPipelineCacheKey& gkey)const {
+void GraphicsPipeline::DumpInfo(std::ostream& os) const {
+    const bool built = IsBuilt();
     os << "vk_graphic";
     os << " ";
-    os << reinterpret_cast<u64>(*pipeline);
+    os << (built ? reinterpret_cast<u64>(*pipeline) : 0);
     os << " ";
     for (int ix = 0; ix < static_cast<int>(NUM_STAGES); ++ix) {
-        os << fmt::format("{:016x}", gkey.unique_hashes[ix + 1]);
+        os << fmt::format("{:016x}", key.unique_hashes[ix + 1]);
         os << " ";
-        auto&& m = spv_modules[ix];
-        os << reinterpret_cast<u64>(*m);
+        os << (built ? reinterpret_cast<u64>(*spv_modules[ix]) : 0);
         os << "|";
     }
 }
 
-void GraphicsPipeline::ReplaceShader(Shader::Stage stage, const std::vector<uint32_t>& code,
-                                     const GraphicsPipelineCacheKey& gkey) {
-    switch (stage) {
-    case Shader::Stage::VertexB: {
-        auto&& vprog = Vulkan::BuildShader(device, code);
-        spv_modules[static_cast<int>(stage)] = std::move(vprog);
-        {
-            const std::string name{fmt::format("Shader {:016x}", gkey.unique_hashes[static_cast<int>(stage) + 1])};
-            spv_modules[static_cast<int>(stage)].SetObjectNameEXT(name.c_str());
-        }
+bool GraphicsPipeline::ReplaceShader(Shader::Stage stage, const std::vector<uint32_t>& code) {
+    const auto index = static_cast<size_t>(stage);
+    std::unique_lock lock{build_mutex};
+    build_condvar.wait(lock, [this] { return IsBuilt(); });
+    lock.unlock();
 
-    }break;
-    case Shader::Stage::Fragment: {
-        auto&& fprog = Vulkan::BuildShader(device, code);
-        spv_modules[static_cast<int>(stage)] = std::move(fprog);
-        {
-            const std::string name{fmt::format("Shader {:016x}", gkey.unique_hashes[static_cast<int>(stage) + 1])};
-            spv_modules[static_cast<int>(stage)].SetObjectNameEXT(name.c_str());
-        }
-
-    }break;
-    default:
-        break;
+    if (index >= NUM_STAGES || !spv_modules[index] || code.empty()) {
+        LOG_WARNING(Render_Vulkan, "Invalid shader replacement at stage {} for pipeline {:016x}",
+                    index, key.Hash());
+        return false;
     }
-
     const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state))};
-    Validate();
-    MakePipeline(render_pass);
+    std::array<std::span<const u32>, NUM_STAGES> replacements{};
+    replacements[index] = code;
+    return TryReplaceShaders(render_pass, replacements, true);
+}
+
+bool GraphicsPipeline::TryReplaceShaders(
+    VkRenderPass render_pass, const std::array<std::span<const u32>, NUM_STAGES>& replacements,
+    bool hot_replace) try {
+    std::array<vk::ShaderModule, NUM_STAGES> modules;
+    for (size_t index = 0; index < replacements.size(); ++index) {
+        if (replacements[index].empty()) {
+            continue;
+        }
+        modules[index] = BuildShader(device, replacements[index]);
+        const auto name = fmt::format("Shader {:016x}", key.unique_hashes[index + 1]);
+        modules[index].SetObjectNameEXT(name.c_str());
+    }
+    MakePipeline(render_pass, &modules, hot_replace);
+    for (size_t index = 0; index < modules.size(); ++index) {
+        if (modules[index]) {
+            spv_modules[index] = std::move(modules[index]);
+        }
+    }
+    return true;
+} catch (const vk::Exception& exception) {
+    for (size_t index = 0; index < replacements.size(); ++index) {
+        if (!replacements[index].empty()) {
+            LOG_ERROR(Render_Vulkan,
+                      "Shader replacement rejected for pipeline {:016x}, stage {}, shader {:016x}: {}",
+                      key.Hash(), index, key.unique_hashes[index + 1], exception.what());
+        }
+    }
+    return false;
 }
 
 void GraphicsPipeline::AddTransition(GraphicsPipeline* transition) {
@@ -560,12 +583,15 @@ void GraphicsPipeline::ConfigureImpl(bool is_indexed, bool line_mode) {
 
     RescalingPushConstant rescaling;
     RenderAreaPushConstant render_area;
+    std::vector<SceneSampledImage> scene_samples;
+    const bool trace_samples = scheduler.HasSceneBindingCallback();
     const VideoCommon::SamplerId* samplers_it{samplers.data()};
     const VideoCommon::ImageViewInOut* views_it{views.data()};
     const auto prepare_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
         buffer_cache.BindHostStageBuffers(stage);
-        PushImageDescriptors(texture_cache, guest_descriptor_queue, device, static_cast<int>(stage), stage_infos[stage], rescaling,
-                             samplers_it, views_it);
+        PushImageDescriptors(texture_cache, guest_descriptor_queue, device, static_cast<int>(stage),
+                             stage_infos[stage], rescaling, samplers_it, views_it,
+                             trace_samples && stage == NUM_STAGES - 1 ? &scene_samples : nullptr);
         const auto& info{stage_infos[stage]};
         if (info.uses_render_area) {
             render_area.uses_render_area = true;
@@ -606,7 +632,7 @@ void GraphicsPipeline::ConfigureImpl(bool is_indexed, bool line_mode) {
         LOG_DBGSCP(Render_Vulkan, "ConfigureEnd {}", os.str());
     }
 
-    ConfigureDraw(rescaling, render_area, line_mode);
+    ConfigureDraw(rescaling, render_area, line_mode, scene_samples, false);
 }
 
 void GraphicsPipeline::ConfigureVtgPassthrough(VkBuffer vtg_ssbo, VkDeviceSize vtg_ssbo_size,
@@ -827,6 +853,7 @@ void GraphicsPipeline::ConfigureVtgPassthrough(VkBuffer vtg_ssbo, VkDeviceSize v
             fs_info.image_descriptors.size());
     }
 
+    std::vector<SceneSampledImage> scene_samples;
     // --- FS stage (stage 4): normal descriptor push ---
     {
         const size_t stage = 4;
@@ -835,7 +862,8 @@ void GraphicsPipeline::ConfigureVtgPassthrough(VkBuffer vtg_ssbo, VkDeviceSize v
         const VideoCommon::ImageViewInOut* views_it{views.data()};
         PushImageDescriptors(texture_cache, guest_descriptor_queue, device,
                              static_cast<int>(stage), stage_infos[stage], rescaling,
-                             samplers_it, views_it);
+                             samplers_it, views_it,
+                             scheduler.HasSceneBindingCallback() ? &scene_samples : nullptr);
         const auto& info{stage_infos[stage]};
         if (g_dbg_render_crash_log) {
             // Log FS texture VkImageView handles for crash investigation
@@ -872,19 +900,23 @@ void GraphicsPipeline::ConfigureVtgPassthrough(VkBuffer vtg_ssbo, VkDeviceSize v
             render_area.uses_render_area);
     }
 
-    ConfigureDraw(rescaling, render_area, line_mode);
+    ConfigureDraw(rescaling, render_area, line_mode, scene_samples, true);
 }
 
 void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
-                                    const RenderAreaPushConstant& render_area,
-                                    bool line_mode) {
-    scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+                                     const RenderAreaPushConstant& render_area, bool line_mode,
+                                     std::span<const SceneSampledImage> scene_samples, bool vtg) {
+    const auto fragment_hash = key.unique_hashes[static_cast<size_t>(Shader::Stage::Fragment) + 1];
+    scheduler.RequestRenderpass(texture_cache.GetFramebuffer(), fragment_hash, scene_samples);
+    if (scheduler.HasSceneBindingCallback()) {
+        scheduler.TraceSceneBindings(key.Hash(), fragment_hash, vtg, line_mode, scene_samples);
+    }
 
-    if (!is_built.load(std::memory_order::relaxed)) {
+    if (!IsBuilt()) {
         // Wait for the pipeline to be built
         scheduler.Record([this](vk::CommandBuffer) {
             std::unique_lock lock{build_mutex};
-            build_condvar.wait(lock, [this] { return is_built.load(std::memory_order::relaxed); });
+            build_condvar.wait(lock, [this] { return IsBuilt(); });
         });
     }
     const bool is_rescaling{texture_cache.IsRescaling()};
@@ -965,7 +997,12 @@ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     });
 }
 
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass,
+                                    const std::array<vk::ShaderModule, NUM_STAGES>* overrides,
+                                    bool hot_replace) {
+    const auto module_at = [&](size_t stage) -> const vk::ShaderModule& {
+        return overrides && (*overrides)[stage] ? (*overrides)[stage] : spv_modules[stage];
+    };
     FixedPipelineState::DynamicState dynamic{};
     if (!key.state.extended_dynamic_state) {
         dynamic = key.state.dynamic_state;
@@ -1027,7 +1064,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     if (!vertex_binding_divisors.empty()) {
         vertex_input_ci.pNext = &input_divisor_ci;
     }
-    const bool has_tess_stages = spv_modules[1] || spv_modules[2];
+    const bool has_tess_stages = module_at(1) || module_at(2);
     auto input_assembly_topology = MaxwellToVK::PrimitiveTopology(device, key.state.topology);
     if (input_assembly_topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
         if (!has_tess_stages) {
@@ -1201,7 +1238,10 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         .maxDepthBounds = 0.0f,
     };
     if (dynamic.depth_bounds_enable && !device.IsDepthBoundsSupported()) {
-        LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+        [[maybe_unused]] static const bool logged = [] {
+            LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+            return true;
+        }();
     }
     static_vector<VkPipelineColorBlendAttachmentState, Maxwell::NumRenderTargets> cb_attachments;
     const size_t num_attachments{NumAttachments(key.state)};
@@ -1303,7 +1343,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     };
     static_vector<VkPipelineShaderStageCreateInfo, 5> shader_stages;
     for (size_t stage = 0; stage < Maxwell::MaxShaderStage; ++stage) {
-        if (!spv_modules[stage]) {
+        const auto& module = module_at(stage);
+        if (!module) {
             continue;
         }
         [[maybe_unused]] auto& stage_ci =
@@ -1312,7 +1353,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
                 .pNext = nullptr,
                 .flags = 0,
                 .stage = MaxwellToVK::ShaderStage(Shader::StageFromIndex(stage)),
-                .module = *spv_modules[stage],
+                .module = *module,
                 .pName = "main",
                 .pSpecializationInfo = nullptr,
             });
@@ -1335,66 +1376,51 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
 
         printf("CreateGraphicsPipeline %s\n", label.c_str());
     }
-    pipeline = device.GetLogical().CreateGraphicsPipeline(
-        {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .pNext = nullptr,
-            .flags = flags,
-            .stageCount = static_cast<u32>(shader_stages.size()),
-            .pStages = shader_stages.data(),
-            .pVertexInputState = &vertex_input_ci,
-            .pInputAssemblyState = &input_assembly_ci,
-            .pTessellationState = &tessellation_ci,
-            .pViewportState = &viewport_ci,
-            .pRasterizationState = &rasterization_ci,
-            .pMultisampleState = &multisample_ci,
-            .pDepthStencilState = &depth_stencil_ci,
-            .pColorBlendState = &color_blend_ci,
-            .pDynamicState = &dynamic_state_ci,
-            .layout = *pipeline_layout,
-            .renderPass = render_pass,
-            .subpass = 0,
-            .basePipelineHandle = nullptr,
-            .basePipelineIndex = 0,
-        },
-        *pipeline_cache);
-    line_mode_pipeline = device.GetLogical().CreateGraphicsPipeline(
-        {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
-            .pNext = nullptr,
-            .flags = flags,
-            .stageCount = static_cast<u32>(shader_stages.size()),
-            .pStages = shader_stages.data(),
-            .pVertexInputState = &vertex_input_ci,
-            .pInputAssemblyState = &input_assembly_ci,
-            .pTessellationState = &tessellation_ci,
-            .pViewportState = &viewport_ci,
-            .pRasterizationState = &line_mode_rasterization_ci,
-            .pMultisampleState = &multisample_ci,
-            .pDepthStencilState = &depth_stencil_ci,
-            .pColorBlendState = &color_blend_ci,
-            .pDynamicState = &dynamic_state_ci,
-            .layout = *pipeline_layout,
-            .renderPass = render_pass,
-            .subpass = 0,
-            .basePipelineHandle = nullptr,
-            .basePipelineIndex = 0,
-        },
-        *pipeline_cache);
+    VkGraphicsPipelineCreateInfo pipeline_ci{
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = flags,
+        .stageCount = static_cast<u32>(shader_stages.size()),
+        .pStages = shader_stages.data(),
+        .pVertexInputState = &vertex_input_ci,
+        .pInputAssemblyState = &input_assembly_ci,
+        .pTessellationState = &tessellation_ci,
+        .pViewportState = &viewport_ci,
+        .pRasterizationState = &rasterization_ci,
+        .pMultisampleState = &multisample_ci,
+        .pDepthStencilState = &depth_stencil_ci,
+        .pColorBlendState = &color_blend_ci,
+        .pDynamicState = &dynamic_state_ci,
+        .layout = *pipeline_layout,
+        .renderPass = render_pass,
+        .subpass = 0,
+        .basePipelineHandle = nullptr,
+        .basePipelineIndex = 0,
+    };
+    auto new_pipeline = device.GetLogical().CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+    pipeline_ci.pRasterizationState = &line_mode_rasterization_ci;
+    auto new_line_mode_pipeline =
+        device.GetLogical().CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
     if (device.HasDebuggingToolAttached()) {
         std::string label = fmt::format("Pipeline {:016x} vs:{:016x} ps:{:016x}",
             key.Hash(),
             key.unique_hashes[static_cast<int>(Shader::Stage::VertexB) + 1],
             key.unique_hashes[static_cast<int>(Shader::Stage::Fragment) + 1]);
-        pipeline.SetObjectNameEXT(label.c_str());
-        line_mode_pipeline.SetObjectNameEXT(label.c_str());
+        new_pipeline.SetObjectNameEXT(label.c_str());
+        new_line_mode_pipeline.SetObjectNameEXT(label.c_str());
     }
-    if (pipeline_statistics) {
-        pipeline_statistics->Collect(*pipeline);
+    if (!hot_replace && pipeline_statistics) {
+        pipeline_statistics->Collect(*new_pipeline);
         if (VideoCore::g_IsPolygonModeLine) {
-            pipeline_statistics->Collect(*line_mode_pipeline);
+            pipeline_statistics->Collect(*new_line_mode_pipeline);
         }
     }
+    if (hot_replace) {
+        // Drain draws using the old handles and invalidate the scheduler's pipeline binding.
+        scheduler.Finish();
+    }
+    pipeline = std::move(new_pipeline);
+    line_mode_pipeline = std::move(new_line_mode_pipeline);
 }
 
 void GraphicsPipeline::Validate() {

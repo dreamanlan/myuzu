@@ -2136,7 +2136,22 @@ When a guest attempts to open the controller applet, it is immediately closed.</
         <translation>端口：</translation>
     </message>
     <message>
+        <location filename="../../src/yuzu/configuration/configure_debug.ui" line="145"/>
+        <source>Enable Local DSL Listener</source>
+        <translation>开启本机 DSL 监听</translation>
+    </message>
+    <message>
+        <location filename="../../src/yuzu/configuration/configure_debug.ui" line="148"/>
+        <source>Accepts commands from this computer only. Changes take effect after restarting yuzu.</source>
+        <translation>仅接受本机命令。更改将在重启 yuzu 后生效。</translation>
+    </message>
+    <message>
         <location filename="../../src/yuzu/configuration/configure_debug.ui" line="157"/>
+        <source>DSL port (restart required):</source>
+        <translation>DSL 端口（重启后生效）：</translation>
+    </message>
+    <message>
+        <location filename="../../src/yuzu/configuration/configure_debug.ui" line="191"/>
         <source>Logging</source>
         <translation>日志</translation>
     </message>

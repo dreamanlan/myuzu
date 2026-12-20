@@ -67,9 +67,10 @@ void Layer::ConfigureDraw(PresentPushConstants* out_push_constants,
                           VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                           VkSampler sampler, size_t image_index,
                           const Tegra::FramebufferConfig& framebuffer,
-                          const Layout::FramebufferLayout& layout) {
+                          const Layout::FramebufferLayout& layout, PresentLayerSource* diagnostic) {
     const auto texture_info = rasterizer.AccelerateDisplay(
-        framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride);
+        framebuffer, framebuffer.address + framebuffer.offset, framebuffer.stride,
+        diagnostic != nullptr);
     const u32 texture_width = texture_info ? texture_info->width : framebuffer.width;
     const u32 texture_height = texture_info ? texture_info->height : framebuffer.height;
     const u32 scaled_width = texture_info ? texture_info->scaled_width : texture_width;
@@ -113,6 +114,18 @@ void Layer::ConfigureDraw(PresentPushConstants* out_push_constants,
 
     UpdateDescriptorSet(source_image_view, sampler, image_index);
     *out_descriptor_set = descriptor_sets[image_index];
+
+    if (diagnostic) {
+        const auto raw_format = use_accelerated ? VK_FORMAT_UNDEFINED : GetFormat(framebuffer);
+        diagnostic->source = use_accelerated ? texture_info->diagnostic_source
+                                             : PresentImageSource{*raw_images[image_index],
+                                                                  raw_format, raw_format,
+                                                                  {raw_width, raw_height},
+                                                                  0, 0, true};
+        diagnostic->accelerated = use_accelerated;
+        diagnostic->filtered = source_image_view != (use_accelerated ? texture_info->image_view
+                                                                     : *raw_image_views[image_index]);
+    }
 }
 
 void Layer::CreateDescriptorPool() {
@@ -148,7 +161,8 @@ void Layer::CreateRawImages(const Tegra::FramebufferConfig& framebuffer) {
 
     for (size_t i = 0; i < image_count; ++i) {
         raw_images[i] =
-            CreateWrappedImage(memory_allocator, {framebuffer.width, framebuffer.height}, format);
+            CreateWrappedImage(memory_allocator, {framebuffer.width, framebuffer.height}, format,
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         raw_image_views[i] = CreateWrappedImageView(device, raw_images[i], format);
     }
 }

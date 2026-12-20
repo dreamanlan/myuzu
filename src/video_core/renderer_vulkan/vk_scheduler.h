@@ -14,6 +14,7 @@
 #include "common/alignment.h"
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
+#include "video_core/renderer_vulkan/present/layer.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
@@ -53,7 +54,8 @@ public:
     void DispatchWork();
 
     /// Requests to begin a renderpass.
-    void RequestRenderpass(const Framebuffer* framebuffer);
+    void RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_hash = 0,
+                           std::span<const SceneSampledImage> samples = {});
 
     /// Requests the current execution context to be able to execute operations only allowed outside
     /// of a renderpass.
@@ -71,6 +73,34 @@ public:
     /// Assigns the query cache.
     void SetQueryCache(VideoCommon::QueryCacheBase<QueryCacheParams>& query_cache_) {
         query_cache = &query_cache_;
+    }
+
+    using ScenePassCallback = std::function<void(VkExtent2D, VkSampleCountFlagBits, bool,
+                                                 std::span<const SceneColorAttachment>)>;
+    void SetScenePassCallback(ScenePassCallback callback) {
+        on_scene_pass_end = std::move(callback);
+    }
+
+    using SceneSampleCallback = std::function<void(u64, std::span<const SceneSampledImage>)>;
+    void SetSceneSampleCallback(SceneSampleCallback callback) {
+        on_scene_sample = std::move(callback);
+    }
+
+    using SceneBindingCallback = std::function<void(size_t, u64, bool, bool,
+                                                    std::span<const SceneSampledImage>)>;
+    void SetSceneBindingCallback(SceneBindingCallback callback) {
+        on_scene_bindings = std::move(callback);
+    }
+
+    [[nodiscard]] bool HasSceneBindingCallback() const noexcept {
+        return static_cast<bool>(on_scene_bindings);
+    }
+
+    void TraceSceneBindings(size_t pipeline_hash, u64 fragment_hash, bool vtg, bool line,
+                            std::span<const SceneSampledImage> samples) const {
+        if (on_scene_bindings && state.renderpass) {
+            on_scene_bindings(pipeline_hash, fragment_hash, vtg, line, samples);
+        }
     }
 
     // Registers a callback to perform on queue submission.
@@ -248,6 +278,13 @@ private:
     u32 num_renderpass_images = 0;
     std::array<VkImage, 9> renderpass_images{};
     std::array<VkImageSubresourceRange, 9> renderpass_image_ranges{};
+    ScenePassCallback on_scene_pass_end;
+    SceneSampleCallback on_scene_sample;
+    SceneBindingCallback on_scene_bindings;
+    std::array<SceneColorAttachment, 8> scene_attachments{};
+    size_t num_scene_attachments{};
+    VkSampleCountFlagBits scene_pass_samples{};
+    bool scene_pass_has_depth{};
 
     std::queue<std::unique_ptr<CommandChunk>> work_queue;
     std::vector<std::unique_ptr<CommandChunk>> chunk_reserve;

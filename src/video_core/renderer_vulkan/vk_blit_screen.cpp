@@ -55,7 +55,9 @@ void BlitScreen::DrawToFrame(RasterizerVulkan& rasterizer, Frame* frame,
                              std::span<const Tegra::FramebufferConfig> framebuffers,
                              const Layout::FramebufferLayout& layout,
                              size_t current_swapchain_image_count,
-                             VkFormat current_swapchain_view_format) {
+                             VkFormat current_swapchain_view_format, bool mark_screenshot,
+                             std::span<PresentLayerSource> diagnostics,
+                             std::vector<PresentDrawInfo>* diagnostic_draws) {
     bool resource_update_required = false;
     bool presentation_recreate_required = false;
 
@@ -107,12 +109,27 @@ void BlitScreen::DrawToFrame(RasterizerVulkan& rasterizer, Frame* frame,
     }
 
     // Perform the draw
-    window_adapt->Draw(rasterizer, scheduler, image_index, layers, framebuffers, layout, frame);
+    window_adapt->Draw(rasterizer, scheduler, image_index, layers, framebuffers, layout, frame,
+                       mark_screenshot, diagnostics, diagnostic_draws);
 
     // Advance to next image
     if (++image_index >= image_count) {
         image_index = 0;
     }
+}
+
+Frame BlitScreen::CreateDiagnosticFrame(const Frame& reference, VkFormat view_format) {
+    Frame frame{};
+    present_manager.RecreateFrame(&frame, reference.width, reference.height, view_format,
+                                  window_adapt->GetRenderPass());
+    return frame;
+}
+
+void BlitScreen::CaptureDiagnosticProbes(std::span<const PresentDrawInfo> draws,
+                                         const Frame& fixed_color, const Frame& known_texture,
+                                         VkBuffer fixed_readback, VkBuffer texture_readback) {
+    window_adapt->CaptureDiagnosticProbes(memory_allocator, scheduler, draws, fixed_color,
+                                         known_texture, fixed_readback, texture_readback);
 }
 
 vk::Framebuffer BlitScreen::CreateFramebuffer(const Layout::FramebufferLayout& layout,

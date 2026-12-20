@@ -8,10 +8,13 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <span>
 #include <type_traits>
+#include <vector>
 
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
+#include "shader_recompiler/stage.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -76,7 +79,8 @@ public:
         GuestDescriptorQueue& guest_descriptor_queue, Common::ThreadWorker* worker_thread,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key, std::array<vk::ShaderModule, NUM_STAGES> stages,
-        const std::array<const Shader::Info*, NUM_STAGES>& infos);
+        const std::array<const Shader::Info*, NUM_STAGES>& infos,
+        std::array<std::vector<u32>, NUM_STAGES> replacements = {});
 
     GraphicsPipeline& operator=(GraphicsPipeline&&) noexcept = delete;
     GraphicsPipeline(GraphicsPipeline&&) noexcept = delete;
@@ -86,10 +90,9 @@ public:
 
     void AddTransition(GraphicsPipeline* transition);
 
-    void DumpInfo(std::ostream& os, const GraphicsPipelineCacheKey& gkey)const;
+    void DumpInfo(std::ostream& os) const;
 
-    void ReplaceShader(Shader::Stage stage, const std::vector<uint32_t>& code,
-                       const GraphicsPipelineCacheKey& gkey);
+    [[nodiscard]] bool ReplaceShader(Shader::Stage stage, const std::vector<uint32_t>& code);
 
     void Configure(bool is_indexed, bool line_mode) {
         configure_func(this, is_indexed, line_mode);
@@ -105,7 +108,7 @@ public:
     }
 
     [[nodiscard]] bool IsBuilt() const noexcept {
-        return is_built.load(std::memory_order::relaxed);
+        return is_built.load(std::memory_order::acquire);
     }
 
     template <typename Spec>
@@ -130,10 +133,15 @@ private:
         bool line_mode);
 
     void ConfigureDraw(const RescalingPushConstant& rescaling,
-        const RenderAreaPushConstant& render_are,
-        bool line_mode);
+                       const RenderAreaPushConstant& render_area, bool line_mode,
+                       std::span<const SceneSampledImage> scene_samples, bool vtg);
 
-    void MakePipeline(VkRenderPass render_pass);
+    void MakePipeline(VkRenderPass render_pass,
+                      const std::array<vk::ShaderModule, NUM_STAGES>* overrides = nullptr,
+                      bool hot_replace = false);
+    bool TryReplaceShaders(VkRenderPass render_pass,
+                           const std::array<std::span<const u32>, NUM_STAGES>& replacements,
+                           bool hot_replace);
 
     void Validate();
 

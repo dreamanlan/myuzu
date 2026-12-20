@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <string>
 #include <variant>
@@ -46,6 +47,8 @@ public:
     ~RendererVulkan() override;
 
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
+    bool RequestPresentDiagnostic() override;
+    bool RequestSceneDiagnostic(u32 first_pass, u64 fragment_hash, u32 descriptor) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 
@@ -63,6 +66,14 @@ private:
                               VkDeviceSize buffer_size);
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
+    void CapturePresentDiagnostic(const Frame& frame,
+                                  std::span<const Tegra::FramebufferConfig> configs,
+                                  std::span<const PresentLayerSource> sources,
+                                  std::span<const PresentDrawInfo> draws);
+
+    struct SceneDiagnostic;
+    void BeginSceneDiagnostic(u32 first_pass);
+    void FinishSceneDiagnostic(std::span<const PresentLayerSource> sources);
 
     Tegra::MaxwellDeviceMemoryManager& device_memory;
     Tegra::GPU& gpu;
@@ -87,6 +98,11 @@ private:
     std::optional<TurboMode> turbo_mode;
 
     Frame applet_frame;
+    std::atomic_bool present_diagnostic_pending{false};
+    std::atomic<u32> scene_diagnostic_request{0};
+    u64 scene_diagnostic_fragment_hash{};
+    u32 scene_diagnostic_descriptor{};
+    std::unique_ptr<SceneDiagnostic> scene_diagnostic;
 };
 
 } // namespace Vulkan

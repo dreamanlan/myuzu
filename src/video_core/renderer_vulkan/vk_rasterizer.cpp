@@ -294,10 +294,13 @@ void RasterizerVulkan::ReplaceSpirvShader(uint64_t hash, int stage, const std::v
     Shader::Stage shader_stage = static_cast<Shader::Stage>(stage);
     if (shader_stage == Shader::Stage::VertexA)
         shader_stage = Shader::Stage::VertexB;
-    int ct = pipeline_cache.ReplaceShader(hash, shader_stage, code);
-    std::stringstream ss;
-    ss << "vulkan replace spirv shader finish, replace " << std::dec << ct << " pipelines, hash:" << std::hex << hash << " stage:" << stage;
-    auto&& msg = ss.str();
+    const auto result = pipeline_cache.ReplaceShader(hash, shader_stage, code);
+    auto msg = fmt::format(
+        "Vulkan SPIR-V replacement {:016x} stage {}: {} replaced ({} VTG fragment), "
+        "{} rejected, {} VTG vertex unchanged, cached: {}",
+        hash, stage, result.replaced, result.vtg_fragment_replaced, result.rejected,
+        result.vtg_vertex_unchanged, result.cached);
+    LOG_INFO(Render_Vulkan, "{}", msg);
     Core::g_MainThreadCaller.RequestLogToView(std::move(msg));
 }
 
@@ -370,7 +373,7 @@ void RasterizerVulkan::PrepareDraw(bool indirect_draw, bool is_indexed, Func&& d
                 ss << "draw direct, vertex num: " << std::dec << draw_state0.vertex_buffer.count;
         }
         ss << " pipeline: ";
-        pipeline->DumpInfo(ss, gkey);
+        pipeline->DumpInfo(ss);
         auto&& msg = ss.str();
         Core::g_MainThreadCaller.RequestLogToView(std::move(msg));
     }
@@ -852,7 +855,7 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
                 }
 
                 // Configure the passthrough pipeline: bind descriptor set, pipeline, render pass.
-                auto* pt_pipeline = vtg_set->passthrough_pipeline;
+                auto* pt_pipeline = vtg_set->passthrough_pipeline.get();
                 pt_pipeline->SetEngine(maxwell3d, gpu_memory);
                 pt_pipeline->ConfigureVtgPassthrough(vtg_output_ssbo, vtg_output_ssbo_size,
                                                      line_mode, logVTG);
@@ -1532,7 +1535,8 @@ void RasterizerVulkan::AccelerateInlineToMemory(GPUVAddr address, size_t copy_si
 }
 
 std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
-    const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride) {
+    const Tegra::FramebufferConfig& config, DAddr framebuffer_addr, u32 pixel_stride,
+    bool inspect_source) {
     if (!framebuffer_addr) {
         return {};
     }
@@ -1553,6 +1557,24 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     info.height = image_view->size.height;
     info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
     info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
+    if (inspect_source) {
+        auto& source = info.diagnostic_source;
+        source.image = info.image;
+        source.view_format = image_view->ViewFormat();
+        source.mip = static_cast<u32>(image_view->range.base.level);
+        source.layer = static_cast<u32>(image_view->range.base.layer);
+        if (const auto* image = image_view->GetBackingImage(); image && image->Handle() == info.image) {
+            const auto& backing = image->BackingImage();
+            const auto extent = backing.Extent();
+            source.storage_format = backing.Format();
+            source.extent = {std::max(1U, extent.width >> source.mip),
+                             std::max(1U, extent.height >> source.mip)};
+            source.can_download = image->info.type == VideoCommon::ImageType::e2D &&
+                                  image_view->Samples() == VK_SAMPLE_COUNT_1_BIT &&
+                                  image->AspectMask() == VK_IMAGE_ASPECT_COLOR_BIT &&
+                                  (backing.UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        }
+    }
     return info;
 }
 
@@ -1953,7 +1975,10 @@ void RasterizerVulkan::UpdateDepthBoundsTestEnable(Tegra::Engines::Maxwell3D::Re
     }
     bool enabled = regs.depth_bounds_enable;
     if (enabled && !device.IsDepthBoundsSupported()) {
-        LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+        [[maybe_unused]] static const bool logged = [] {
+            LOG_WARNING(Render_Vulkan, "Depth bounds is enabled but not supported");
+            return true;
+        }();
         enabled = false;
     }
     scheduler.Record([enable = enabled](vk::CommandBuffer cmdbuf) {

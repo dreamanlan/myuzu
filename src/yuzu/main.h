@@ -452,6 +452,7 @@ private slots:
     void OnEmulationStopTimeExpired();
 
 private:
+    void CaptureScreenshot(bool allow_save_as_dialog);
     QString GetGameListErrorRemoving(InstalledEntryType type) const;
     void RemoveBaseContent(u64 program_id, InstalledEntryType type);
     void RemoveUpdateContent(u64 program_id, InstalledEntryType type);

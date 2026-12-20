@@ -40,6 +40,14 @@ public:
     /// Finalize rendering the guest frame and draw into the presentation texture
     virtual void Composite(std::span<const Tegra::FramebufferConfig> layers) = 0;
 
+    /// Arm a one-shot capture of the next displayed frame's composition inputs and output.
+    virtual bool RequestPresentDiagnostic() { return false; }
+
+    /// Arm a one-shot trace of the next complete presentation interval's graphics attachments.
+    virtual bool RequestSceneDiagnostic(u32 first_pass, u64 fragment_hash, u32 descriptor) {
+        return false;
+    }
+
     /// Get the tiled applet layer capture buffer
     virtual std::vector<u8> GetAppletCaptureBuffer() = 0;
 

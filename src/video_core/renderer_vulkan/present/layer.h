@@ -35,6 +35,43 @@ struct PresentPushConstants;
 class RasterizerVulkan;
 class Scheduler;
 
+struct PresentImageSource {
+    VkImage image{};
+    VkFormat storage_format{};
+    VkFormat view_format{};
+    VkExtent2D extent{};
+    u32 mip{};
+    u32 layer{};
+    bool can_download{};
+};
+
+struct SceneColorAttachment {
+    PresentImageSource source;
+    GPUVAddr address{};
+    u32 slot{};
+};
+
+struct SceneSampledImage {
+    GPUVAddr address{};
+    VkImage image{};
+    VkImageView view{};
+    VkSampler sampler{};
+    VkImageSubresourceRange range{};
+    VkFormat storage_format{};
+    VkFormat view_format{};
+    VkExtent2D extent{};
+    bool can_download{};
+    u32 descriptor{};
+    u32 element{};
+    u32 texture_type{};
+};
+
+struct PresentLayerSource {
+    PresentImageSource source;
+    bool accelerated{};
+    bool filtered{};
+};
+
 class Layer final {
 public:
     explicit Layer(const Device& device, MemoryAllocator& memory_allocator, Scheduler& scheduler,
@@ -47,7 +84,8 @@ public:
                        VkDescriptorSet* out_descriptor_set, RasterizerVulkan& rasterizer,
                        VkSampler sampler, size_t image_index,
                        const Tegra::FramebufferConfig& framebuffer,
-                       const Layout::FramebufferLayout& layout);
+                       const Layout::FramebufferLayout& layout,
+                       PresentLayerSource* diagnostic);
 
 private:
     void CreateDescriptorPool();

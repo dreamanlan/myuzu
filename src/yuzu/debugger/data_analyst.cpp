@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <atomic>
+#include <charconv>
+#include <exception>
 #include <functional>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 #include <fstream>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <fmt/format.h>
 
 #include "yuzu/debugger/data_analyst.h"
@@ -40,10 +45,24 @@
 #include "common/fs/fs.h"
 #include "main.h"
 
+#include <QDir>
 #include <QFileDialog>
+#include <QHostAddress>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QMessageBox>
 #include <QMetaObject>
+#include <QNetworkProxy>
+#include <QPointer>
+#include <QRandomGenerator>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <QThread>
+
+#include "common/logging/log.h"
+#include "common/scope_exit.h"
 
 namespace {
 std::mutex log_widget_mutex;
@@ -65,6 +84,226 @@ void DispatchLogToView(std::string message, Qt::ConnectionType connection_type) 
     }, Qt::QueuedConnection);
 }
 } // namespace
+
+namespace {
+
+struct LocalDslCommandState {
+    std::atomic_bool pending{false};
+    std::atomic_bool stopping{false};
+};
+
+class LocalDslWorker : public QObject {
+public:
+    using ExecuteCommand = std::function<void(std::string)>;
+
+    LocalDslWorker(DataAnalystWidget& widget_, ExecuteCommand execute_,
+                   std::shared_ptr<LocalDslCommandState> command_state_)
+        : widget(widget_), execute(std::move(execute_)), command_state(std::move(command_state_)) {
+        connect(&server, &QLocalServer::newConnection, this, [this] {
+            while (auto* socket = server.nextPendingConnection()) {
+                AcceptConnection(*socket, false);
+            }
+        });
+        connect(&tcp_server, &QTcpServer::newConnection, this, [this] {
+            while (auto* socket = tcp_server.nextPendingConnection()) {
+                AcceptConnection(*socket, true);
+            }
+        });
+    }
+
+    void Listen(u16 port) {
+        if (command_state->stopping.load()) {
+            return;
+        }
+        directory.emplace(QDir(QDir::tempPath()).filePath(QStringLiteral("yuzu-dsl-XXXXXX")));
+        if (!directory->isValid()) {
+            LOG_ERROR(Frontend, "Cannot create private DSL socket directory: {}",
+                      directory->errorString().toStdString());
+            return;
+        }
+        server.setSocketOptions(QLocalServer::UserAccessOption);
+        server.setMaxPendingConnections(1);
+        if (!server.listen(directory->filePath(QStringLiteral("cmd.sock")))) {
+            LOG_ERROR(Frontend, "Cannot listen for local DSL commands: {}",
+                      server.errorString().toStdString());
+            return;
+        }
+        LOG_INFO(Frontend, "Local DSL socket: {}", server.fullServerName().toStdString());
+
+        std::array<quint32, 8> random_words{};
+        QRandomGenerator::system()->generate(random_words.begin(), random_words.end());
+        token = QByteArray(reinterpret_cast<const char*>(random_words.data()), sizeof(random_words))
+                    .toHex();
+        tcp_server.setProxy(QNetworkProxy::NoProxy);
+        tcp_server.setMaxPendingConnections(1);
+        if (!tcp_server.listen(QHostAddress::LocalHost, port)) {
+            LOG_ERROR(Frontend, "Cannot listen for local DSL commands on 127.0.0.1:{}: {}", port,
+                      tcp_server.errorString().toStdString());
+            return;
+        }
+
+        token_file.setFileTemplate(directory->filePath(QStringLiteral("tcp-token-XXXXXX")));
+        if (!token_file.open() || !token_file.setPermissions(QFile::ReadOwner | QFile::WriteOwner) ||
+            token_file.write(token) != token.size() || !token_file.flush()) {
+            LOG_ERROR(Frontend, "Cannot create the private DSL token file: {}",
+                      token_file.errorString().toStdString());
+            tcp_server.close();
+            return;
+        }
+        token_file.close();
+        LOG_INFO(Frontend, "Local DSL TCP: 127.0.0.1:{}", tcp_server.serverPort());
+        LOG_INFO(Frontend, "Local DSL token file: {}", token_file.fileName().toStdString());
+    }
+
+private:
+    static constexpr qint64 MaxCommandSize = 64 * 1024;
+
+    static void Reply(QLocalSocket& socket, const QByteArray& status) {
+        socket.write(status);
+        socket.disconnectFromServer();
+    }
+
+    static void Reply(QTcpSocket& socket, const QByteArray& status) {
+        socket.write(status);
+        socket.disconnectFromHost();
+    }
+
+    template <typename Socket>
+    void AcceptConnection(Socket& socket, bool tcp) {
+        connect(&socket, &Socket::disconnected, this, [this, connection = &socket] {
+            if (client == connection) {
+                client.clear();
+            }
+            connection->deleteLater();
+        });
+        if (command_state->stopping.load()) {
+            Reply(socket, "ERR shutting down\n");
+            return;
+        }
+        if (client || command_state->pending.load()) {
+            Reply(socket, "ERR busy\n");
+            return;
+        }
+        client = &socket;
+        const qint64 limit = MaxCommandSize + (tcp ? token.size() + 1 : 0);
+        socket.setReadBufferSize(limit + 1);
+        connect(&socket, &QIODevice::readyRead, this,
+                [this, &socket, tcp, limit] { ReadCommand(socket, tcp, limit); });
+        QTimer::singleShot(5000, &socket, [&socket] {
+            if (socket.state() == Socket::ConnectedState) {
+                Reply(socket, "ERR timeout waiting for command\n");
+            }
+        });
+        ReadCommand(socket, tcp, limit);
+    }
+
+    template <typename Socket>
+    void ReadCommand(Socket& socket, bool tcp, qint64 limit) {
+        if (socket.state() != Socket::ConnectedState) {
+            return;
+        }
+        if (!socket.canReadLine()) {
+            if (socket.bytesAvailable() > limit) {
+                Reply(socket, "ERR command too long\n");
+            }
+            return;
+        }
+        auto line = socket.readLine(limit + 2);
+        if (!line.endsWith('\n') || line.size() > limit + 1) {
+            Reply(socket, "ERR command too long\n");
+            return;
+        }
+        line.chop(1);
+        if (line.endsWith('\r')) {
+            line.chop(1);
+        }
+        if (tcp) {
+            const auto length = token.size();
+            if (line.size() <= length || line.at(length) != ' ' || !MatchesToken(line)) {
+                Reply(socket, "ERR unauthorized\n");
+                return;
+            }
+            line.remove(0, length + 1);
+        }
+        if (line.trimmed().isEmpty() || line.contains('\0') || socket.bytesAvailable() != 0) {
+            Reply(socket, "ERR expected one nonempty command per connection\n");
+            return;
+        }
+
+        if (command_state->stopping.load()) {
+            Reply(socket, "ERR shutting down\n");
+            return;
+        }
+
+        // Only the worker reserves the single slot; the GUI releases it after Exec returns.
+        command_state->pending.store(true);
+        const bool posted = QMetaObject::invokeMethod(
+            &widget,
+            [state = command_state, run = execute, command = line.toStdString()]() mutable {
+                SCOPE_EXIT { state->pending.store(false); };
+                if (state->stopping.load()) {
+                    return;
+                }
+                try {
+                    run(std::move(command));
+                } catch (const std::exception& e) {
+                    LOG_ERROR(Frontend, "Local DSL command failed: {}", e.what());
+                }
+            },
+            Qt::QueuedConnection);
+        if (!posted) {
+            command_state->pending.store(false);
+            Reply(socket, "ERR could not dispatch command\n");
+            return;
+        }
+        // Acknowledge enqueueing, not execution or script completion.
+        Reply(socket, "OK dispatched\n");
+    }
+
+    bool MatchesToken(const QByteArray& line) const {
+        unsigned int difference = 0;
+        for (decltype(token.size()) i = 0; i < token.size(); ++i) {
+            difference |= static_cast<unsigned char>(line.at(i) ^ token.at(i));
+        }
+        return difference == 0;
+    }
+
+    DataAnalystWidget& widget;
+    ExecuteCommand execute;
+    std::shared_ptr<LocalDslCommandState> command_state;
+    std::optional<QTemporaryDir> directory;
+    QTemporaryFile token_file{this};
+    QByteArray token;
+    QPointer<QIODevice> client;
+    QLocalServer server{this};
+    QTcpServer tcp_server{this};
+};
+
+} // namespace
+
+class LocalDslServer {
+public:
+    LocalDslServer(DataAnalystWidget& widget, u16 port, LocalDslWorker::ExecuteCommand execute) {
+        auto* worker = new LocalDslWorker(widget, std::move(execute), command_state);
+        worker->moveToThread(&thread);
+        thread.setObjectName(QStringLiteral("Local DSL I/O"));
+        QObject::connect(&thread, &QThread::started, worker, [worker, port] { worker->Listen(port); },
+                         Qt::QueuedConnection);
+        QObject::connect(&thread, &QThread::finished, worker, &QObject::deleteLater);
+        thread.start();
+    }
+
+    ~LocalDslServer() {
+        command_state->stopping.store(true);
+        // The worker never waits for GUI work, so it can be joined from the GUI thread.
+        thread.quit();
+        thread.wait();
+    }
+
+private:
+    std::shared_ptr<LocalDslCommandState> command_state = std::make_shared<LocalDslCommandState>();
+    QThread thread;
+};
 
 namespace Core {
     struct MainThreadCaller::Impl {
@@ -211,6 +450,9 @@ public:
     virtual ~BraceApiProvider() = default;
 public:
     virtual void LogToView(const std::string& info)const override {
+        if (QThread::currentThread() == m_Widget.thread() && m_Widget.localDslServer) {
+            LOG_INFO(Frontend, "Brace DSL: {}", info);
+        }
         m_Widget.AddLog(info);
     }
     virtual bool ExecCommand(std::string&& cmd, std::string&& arg)const override {
@@ -225,6 +467,55 @@ public:
 
         if (cmd == "help") {
             m_Widget.ShowHelp(arg);
+            return true;
+        }
+        else if (cmd == "screenshot" && arg.empty()) {
+            m_Widget.SaveScreenshot();
+            return true;
+        }
+        else if (cmd == "presentdiag") {
+            if (!arg.empty()) {
+                LogToView("presentdiag takes no arguments");
+            } else if (!m_Widget.GetSystem().IsPoweredOn()) {
+                LogToView("presentdiag requires a running Vulkan game");
+            } else if (!m_Widget.GetSystem().Renderer().RequestPresentDiagnostic()) {
+                LogToView("presentdiag is already pending or unsupported by this renderer");
+            } else {
+                LogToView("presentdiag armed for the next displayed frame; see yuzu log for results");
+            }
+            return true;
+        }
+        else if (cmd == "scenediag") {
+            u32 first_pass = 1;
+            u64 fragment_hash = 0;
+            u32 descriptor = 0;
+            std::istringstream args{arg};
+            std::string pass_arg, hash_arg, descriptor_arg, extra;
+            const auto parse = [](std::string_view text, auto& value, int base) {
+                if (base == 16 && (text.starts_with("0x") || text.starts_with("0X"))) {
+                    text.remove_prefix(2);
+                }
+                const auto end = text.data() + text.size();
+                const auto [ptr, ec] = std::from_chars(text.data(), end, value, base);
+                return ec == std::errc{} && ptr == end;
+            };
+            if ((args >> pass_arg) &&
+                (!parse(pass_arg, first_pass, 10) || first_pass == 0 || first_pass > 2048 ||
+                 ((args >> hash_arg) &&
+                  (!parse(hash_arg, fragment_hash, 16) || fragment_hash == 0 ||
+                   !(args >> descriptor_arg) || !parse(descriptor_arg, descriptor, 10) ||
+                   (args >> extra))))) {
+                LogToView("scenediag [first_pass (1-2048) [fragment_hash (hex) descriptor]]");
+                return true;
+            }
+            if (!m_Widget.GetSystem().IsPoweredOn()) {
+                LogToView("scenediag requires a running Vulkan game");
+            } else if (!m_Widget.GetSystem().Renderer().RequestSceneDiagnostic(
+                           first_pass, fragment_hash, descriptor)) {
+                LogToView("scenediag is already pending or unsupported by this renderer");
+            } else {
+                LogToView("scenediag armed for the next complete frame interval; see screenshots and yuzu log");
+            }
             return true;
         }
         else if (cmd == "start") {
@@ -616,114 +907,117 @@ private:
 
 void DataAnalystWidget::InitCmdDocs() {
     //in DataAnalyst
-    cmdDocs.insert(std::make_pair("help", "help filter, show commands and apis"));
-    cmdDocs.insert(std::make_pair("start", "start, start or continue game, same as menu"));
-    cmdDocs.insert(std::make_pair("pause", "pause, pause game, same as menu"));
-    cmdDocs.insert(std::make_pair("stop", "stop, stop game, same as menu but no confirm"));
-    cmdDocs.insert(std::make_pair("restart", "restart, restart game, same as menu but no confirm"));
-    cmdDocs.insert(std::make_pair("enablesniffer", "enablesniffer"));
-    cmdDocs.insert(std::make_pair("disablesniffer", "disablesniffer"));
-    cmdDocs.insert(std::make_pair("refresh", "refresh tag, refresh output list"));
-    cmdDocs.insert(std::make_pair("showall", "showall tag, show all output list"));
-    cmdDocs.insert(std::make_pair("clearall", "clearall, clear all sniffer data and output list"));
-    cmdDocs.insert(std::make_pair("setsniffingscope", "setsniffingscope section_key, set sniffing scope with memory section key (id or name)"));
-    cmdDocs.insert(std::make_pair("clearlist", "clearlist, clear output list"));
-    cmdDocs.insert(std::make_pair("savelist", "savelist file, save output list"));
-    cmdDocs.insert(std::make_pair("setmaxlist", "setmaxlist ct, set max output list count"));
-    cmdDocs.insert(std::make_pair("setmaxrecords", "setmaxrecords ct, set sniffer records showed in output list, def 10"));
-    cmdDocs.insert(std::make_pair("setmaxhistories", "setmaxhistories ct, set sniffer history count showed in output list, def 10"));
-    cmdDocs.insert(std::make_pair("setmaxrollbacks", "setmaxrollbacks ct, set sniffer rollback count showed in output list, def 10"));
-    cmdDocs.insert(std::make_pair("enablecapture", "enablecapture, enable capture screen, capture current screen image to analysis"));
-    cmdDocs.insert(std::make_pair("disablecapture", "disablecapture, disable capture screen"));
-    cmdDocs.insert(std::make_pair("captureinterval", "captureinterval ms, capture screen interval time"));
-    cmdDocs.insert(std::make_pair("logcapturetime", "logcapturetime, log capture screen cost for profiling"));
-    cmdDocs.insert(std::make_pair("dontlogcapturetime", "dontlogcapturetime, close capture screen cost log"));
-    cmdDocs.insert(std::make_pair("showbutton", "showbutton index, show button param package"));
-    cmdDocs.insert(std::make_pair("showstick", "showstick index, show stick param package"));
-    cmdDocs.insert(std::make_pair("showmotion", "showmotion index, show motion param package"));
-    cmdDocs.insert(std::make_pair("showinput", "showinput, show gamepad input state"));
-    cmdDocs.insert(std::make_pair("dumpshaderinfo", "dumpshaderinfo file, request dump shader hash info"));
-    cmdDocs.insert(std::make_pair("setpolygonmodeline", "setpolygonmodeline 0_or_1, set line render mode"));
-    cmdDocs.insert(std::make_pair("setminvertexnum", "setminvertexnum num, set min vertex num for line render mode, open interval, def 6"));
-    cmdDocs.insert(std::make_pair("setmaxvertexnum", "setmaxvertexnum num, set max vertex num for line render mode, open interval, def 64"));
-    cmdDocs.insert(std::make_pair("setmindrawcount", "setmindrawcount num, set min drawcount for line render mode, for indirect draw, open interval, def 2"));
-    cmdDocs.insert(std::make_pair("setmaxdrawcount", "setmaxdrawcount num, set max drawcount for line render mode, for indirect draw, open interval, def 12"));
-    cmdDocs.insert(std::make_pair("addvshash", "addvshash hash, set vs hash for line render mode"));
-    cmdDocs.insert(std::make_pair("removevshash", "removevshash hash, remove vs hash for line render mode"));
-    cmdDocs.insert(std::make_pair("clearvshashes", "clearvshashes, clear all vs hashes for line render mode"));
-    cmdDocs.insert(std::make_pair("addpshash", "addpshash hash, set ps hash for line render mode"));
-    cmdDocs.insert(std::make_pair("removepshash", "removepshash hash, remove ps hash for line render mode"));
-    cmdDocs.insert(std::make_pair("clearpshashes", "clearpshashes, clear all ps hashes for line render mode"));
-    cmdDocs.insert(std::make_pair("setlinemodelogframecount", "setlinemodelogframecount num, def 2"));
-    cmdDocs.insert(std::make_pair("requestlinemodelog", "requestlinemodelog, log shader info in line render mode"));
-    cmdDocs.insert(std::make_pair("requestpipelinedebugargs", "requestpipelinedebugargs, log  pipeline debug command args"));
+    cmdDocs.emplace("help", "help filter, show commands and apis");
+    cmdDocs.emplace("screenshot", "screenshot, save a built-in screenshot without a dialog");
+    cmdDocs.emplace("presentdiag", "presentdiag, capture same-frame Vulkan display sources, composition, and two diagnostic probes");
+    cmdDocs.emplace("scenediag", "scenediag [first_pass [fragment_hash descriptor]], capture Vulkan color attachments and trace bindings; optionally read texture element 0 before a matching pass");
+    cmdDocs.emplace("start", "start, start or continue game, same as menu");
+    cmdDocs.emplace("pause", "pause, pause game, same as menu");
+    cmdDocs.emplace("stop", "stop, stop game, same as menu but no confirm");
+    cmdDocs.emplace("restart", "restart, restart game, same as menu but no confirm");
+    cmdDocs.emplace("enablesniffer", "enablesniffer");
+    cmdDocs.emplace("disablesniffer", "disablesniffer");
+    cmdDocs.emplace("refresh", "refresh tag, refresh output list");
+    cmdDocs.emplace("showall", "showall tag, show all output list");
+    cmdDocs.emplace("clearall", "clearall, clear all sniffer data and output list");
+    cmdDocs.emplace("setsniffingscope", "setsniffingscope section_key, set sniffing scope with memory section key (id or name)");
+    cmdDocs.emplace("clearlist", "clearlist, clear output list");
+    cmdDocs.emplace("savelist", "savelist file, save output list");
+    cmdDocs.emplace("setmaxlist", "setmaxlist ct, set max output list count");
+    cmdDocs.emplace("setmaxrecords", "setmaxrecords ct, set sniffer records showed in output list, def 10");
+    cmdDocs.emplace("setmaxhistories", "setmaxhistories ct, set sniffer history count showed in output list, def 10");
+    cmdDocs.emplace("setmaxrollbacks", "setmaxrollbacks ct, set sniffer rollback count showed in output list, def 10");
+    cmdDocs.emplace("enablecapture", "enablecapture, enable capture screen, capture current screen image to analysis");
+    cmdDocs.emplace("disablecapture", "disablecapture, disable capture screen");
+    cmdDocs.emplace("captureinterval", "captureinterval ms, capture screen interval time");
+    cmdDocs.emplace("logcapturetime", "logcapturetime, log capture screen cost for profiling");
+    cmdDocs.emplace("dontlogcapturetime", "dontlogcapturetime, close capture screen cost log");
+    cmdDocs.emplace("showbutton", "showbutton index, show button param package");
+    cmdDocs.emplace("showstick", "showstick index, show stick param package");
+    cmdDocs.emplace("showmotion", "showmotion index, show motion param package");
+    cmdDocs.emplace("showinput", "showinput, show gamepad input state");
+    cmdDocs.emplace("dumpshaderinfo", "dumpshaderinfo file, request dump shader hash info");
+    cmdDocs.emplace("setpolygonmodeline", "setpolygonmodeline 0_or_1, set line render mode");
+    cmdDocs.emplace("setminvertexnum", "setminvertexnum num, set min vertex num for line render mode, open interval, def 6");
+    cmdDocs.emplace("setmaxvertexnum", "setmaxvertexnum num, set max vertex num for line render mode, open interval, def 64");
+    cmdDocs.emplace("setmindrawcount", "setmindrawcount num, set min drawcount for line render mode, for indirect draw, open interval, def 2");
+    cmdDocs.emplace("setmaxdrawcount", "setmaxdrawcount num, set max drawcount for line render mode, for indirect draw, open interval, def 12");
+    cmdDocs.emplace("addvshash", "addvshash hash, set vs hash for line render mode");
+    cmdDocs.emplace("removevshash", "removevshash hash, remove vs hash for line render mode");
+    cmdDocs.emplace("clearvshashes", "clearvshashes, clear all vs hashes for line render mode");
+    cmdDocs.emplace("addpshash", "addpshash hash, set ps hash for line render mode");
+    cmdDocs.emplace("removepshash", "removepshash hash, remove ps hash for line render mode");
+    cmdDocs.emplace("clearpshashes", "clearpshashes, clear all ps hashes for line render mode");
+    cmdDocs.emplace("setlinemodelogframecount", "setlinemodelogframecount num, def 2");
+    cmdDocs.emplace("requestlinemodelog", "requestlinemodelog, log shader info in line render mode");
+    cmdDocs.emplace("requestpipelinedebugargs", "requestpipelinedebugargs, log  pipeline debug command args");
 
     //in MemorySniffer
-    cmdDocs.insert(std::make_pair("refreshsnapshot", "refreshsnapshot, snapshot sniffied memory data, same as UI"));
-    cmdDocs.insert(std::make_pair("keepunchanged", "keepunchanged, keep unchanged memory data, not refresh data"));
-    cmdDocs.insert(std::make_pair("keepchanged", "keepchanged, keep changed memory data, not refresh data"));
-    cmdDocs.insert(std::make_pair("keepincreased", "keepincreased, keep increased memory data, not refresh data"));
-    cmdDocs.insert(std::make_pair("keepdecreased", "keepdecreased, keep decreased memory data, not refresh data"));
-    cmdDocs.insert(std::make_pair("keepvalue", "keepvalue val, keep memory data with value, not refresh data"));
-    cmdDocs.insert(std::make_pair("addtotracewrite", "addtotracewrite, add result memory to trace write, same as UI"));
-    cmdDocs.insert(std::make_pair("setdebugsnapshot", "setdebugsnapshot 0_or_1"));
-    cmdDocs.insert(std::make_pair("clearloginsts", "clearloginsts, clear all log instructions"));
-    cmdDocs.insert(std::make_pair("addlogbl", "addlogbl, add BL/BLR/BLRxxx to log instructions"));
-    cmdDocs.insert(std::make_pair("addlogbc", "addlogbc, add B.cond/BC.cond/CBNZ/CBZ/TBNZ/TBZ to log instructions"));
-    cmdDocs.insert(std::make_pair("addlogb", "addlogb, add B/BR/BRxxx to log instructions"));
-    cmdDocs.insert(std::make_pair("addlogret", "addlogret, add RET/RETxxx to log instructions"));
-    cmdDocs.insert(std::make_pair("settracescope", "settracescope section_key"));
-    cmdDocs.insert(std::make_pair("settracescopebegin", "settracescopebegin addr"));
-    cmdDocs.insert(std::make_pair("settracescopeend", "settracescopeend addr"));
-    cmdDocs.insert(std::make_pair("settracepid", "settracepid pid"));
-    cmdDocs.insert(std::make_pair("cleartrace", "cleartrace"));
-    cmdDocs.insert(std::make_pair("starttrace", "starttrace or starttrace ix, start trace immediately"));
-    cmdDocs.insert(std::make_pair("stoptrace", "stoptrace or stoptrace ix, stop trace immediately"));
-    cmdDocs.insert(std::make_pair("setmaxstepcount", "setmaxstepcount num, max step count per break"));
-    cmdDocs.insert(std::make_pair("addtraceread", "addtraceread addr"));
-    cmdDocs.insert(std::make_pair("removetraceread", "removetraceread addr"));
-    cmdDocs.insert(std::make_pair("addtracewrite", "addtracewrite addr"));
-    cmdDocs.insert(std::make_pair("removetracewrite", "removetracewrite addr"));
-    cmdDocs.insert(std::make_pair("addtracepointer", "addtracepointer addr"));
-    cmdDocs.insert(std::make_pair("removetracepointer", "removetracepointer addr"));
-    cmdDocs.insert(std::make_pair("addtracecstring", "addtracecstring addr"));
-    cmdDocs.insert(std::make_pair("removetracecstring", "removetracecstring addr"));
-    cmdDocs.insert(std::make_pair("addbp", "addbp addr, add breakpoint"));
-    cmdDocs.insert(std::make_pair("removebp", "removebp addr, remove breakpoint"));
-    cmdDocs.insert(std::make_pair("setstarttracebp", "setstarttracebp addr, add breakpoint for start trace"));
-    cmdDocs.insert(std::make_pair("setstoptracebp", "setstoptracebp addr, add breakpoint for stop trace"));
-    cmdDocs.insert(std::make_pair("settraceswi", "settraceswi swi, trace software interrupt"));
-    cmdDocs.insert(std::make_pair("usepccountarray", "usepccountarray 0_or_1, record pc in trace"));
-    cmdDocs.insert(std::make_pair("setmaxpccount", "setmaxpccount num, max pc count for save, def 10"));
-    cmdDocs.insert(std::make_pair("startpccount", "startpccount or startpccount ix, start pc count immediately"));
-    cmdDocs.insert(std::make_pair("stoppccount", "stoppccount or stoppccount ix, stop pc count immediately"));
-    cmdDocs.insert(std::make_pair("clearpccount", "clearpccount, clear pc count info"));
-    cmdDocs.insert(std::make_pair("storepccount", "storepccount, store current snapshot as last pc count info"));
-    cmdDocs.insert(std::make_pair("keeppccount", "keeppccount, keep last and current pc count info"));
-    cmdDocs.insert(std::make_pair("keepnewpccount", "keepnewpccount, keep that not in last pc count info"));
-    cmdDocs.insert(std::make_pair("keepsamepccount", "keepsamepccount, keep that both in last and current pc count info"));
-    cmdDocs.insert(std::make_pair("savepccount", "savepccount file, save result pc count info"));
-    cmdDocs.insert(std::make_pair("cleartracebuffer", "cleartracebuffer"));
-    cmdDocs.insert(std::make_pair("savetracebuffer", "savetracebuffer file, save trace buffer data"));
-    cmdDocs.insert(std::make_pair("setsession", "setsession handle, set monitor session for software interrupt"));
-    cmdDocs.insert(std::make_pair("clearmemscope", "clearmemscope, clear memory search scope"));
-    cmdDocs.insert(std::make_pair("setmemscope", "setmemscope section_key, set memory search scope with section key (id or name)"));
-    cmdDocs.insert(std::make_pair("setmemscopebegin", "setmemscopebegin addr, set memory search scope"));
-    cmdDocs.insert(std::make_pair("setmemscopeend", "setmemscopeend addr, set memory search scope"));
-    cmdDocs.insert(std::make_pair("setmempid", "setmempid pid, set memory search process id"));
-    cmdDocs.insert(std::make_pair("setmemstep", "setmemstep num, set addr step for memory search"));
-    cmdDocs.insert(std::make_pair("setmemsize", "setmemsize num, set data size for memory search"));
-    cmdDocs.insert(std::make_pair("setmemrange", "setmemrange num, set data addr range for memory search"));
-    cmdDocs.insert(std::make_pair("setmemcount", "setmemcount num, set max count for memory search"));
-    cmdDocs.insert(std::make_pair("saveresult", "saveresult file, save result memory snapshot"));
-    cmdDocs.insert(std::make_pair("savehistory", "savehistory file, save history memory snapshot"));
-    cmdDocs.insert(std::make_pair("saverollback", "saverollback file, save rollback memory snapshot"));
-    cmdDocs.insert(std::make_pair("dumpreg", "dumpreg, dump current register value of physics cores"));
-    cmdDocs.insert(std::make_pair("dumpsession", "dumpsession, dump sessions info"));
-    cmdDocs.insert(std::make_pair("listprocess", "listprocess, list processes info"));
-    cmdDocs.insert(std::make_pair("loaddbgscp", "loaddbgscp, load debug/hook bytecode"));
-    cmdDocs.insert(std::make_pair("pausedbgscp", "pausedbgscp, pause debug/hook bytecode"));
-    cmdDocs.insert(std::make_pair("resumedbgscp", "resumedbgscp, resume debug/hook bytecode"));
+    cmdDocs.emplace("refreshsnapshot", "refreshsnapshot, snapshot sniffied memory data, same as UI");
+    cmdDocs.emplace("keepunchanged", "keepunchanged, keep unchanged memory data, not refresh data");
+    cmdDocs.emplace("keepchanged", "keepchanged, keep changed memory data, not refresh data");
+    cmdDocs.emplace("keepincreased", "keepincreased, keep increased memory data, not refresh data");
+    cmdDocs.emplace("keepdecreased", "keepdecreased, keep decreased memory data, not refresh data");
+    cmdDocs.emplace("keepvalue", "keepvalue val, keep memory data with value, not refresh data");
+    cmdDocs.emplace("addtotracewrite", "addtotracewrite, add result memory to trace write, same as UI");
+    cmdDocs.emplace("setdebugsnapshot", "setdebugsnapshot 0_or_1");
+    cmdDocs.emplace("clearloginsts", "clearloginsts, clear all log instructions");
+    cmdDocs.emplace("addlogbl", "addlogbl, add BL/BLR/BLRxxx to log instructions");
+    cmdDocs.emplace("addlogbc", "addlogbc, add B.cond/BC.cond/CBNZ/CBZ/TBNZ/TBZ to log instructions");
+    cmdDocs.emplace("addlogb", "addlogb, add B/BR/BRxxx to log instructions");
+    cmdDocs.emplace("addlogret", "addlogret, add RET/RETxxx to log instructions");
+    cmdDocs.emplace("settracescope", "settracescope section_key");
+    cmdDocs.emplace("settracescopebegin", "settracescopebegin addr");
+    cmdDocs.emplace("settracescopeend", "settracescopeend addr");
+    cmdDocs.emplace("settracepid", "settracepid pid");
+    cmdDocs.emplace("cleartrace", "cleartrace");
+    cmdDocs.emplace("starttrace", "starttrace or starttrace ix, start trace immediately");
+    cmdDocs.emplace("stoptrace", "stoptrace or stoptrace ix, stop trace immediately");
+    cmdDocs.emplace("setmaxstepcount", "setmaxstepcount num, max step count per break");
+    cmdDocs.emplace("addtraceread", "addtraceread addr");
+    cmdDocs.emplace("removetraceread", "removetraceread addr");
+    cmdDocs.emplace("addtracewrite", "addtracewrite addr");
+    cmdDocs.emplace("removetracewrite", "removetracewrite addr");
+    cmdDocs.emplace("addtracepointer", "addtracepointer addr");
+    cmdDocs.emplace("removetracepointer", "removetracepointer addr");
+    cmdDocs.emplace("addtracecstring", "addtracecstring addr");
+    cmdDocs.emplace("removetracecstring", "removetracecstring addr");
+    cmdDocs.emplace("addbp", "addbp addr, add breakpoint");
+    cmdDocs.emplace("removebp", "removebp addr, remove breakpoint");
+    cmdDocs.emplace("setstarttracebp", "setstarttracebp addr, add breakpoint for start trace");
+    cmdDocs.emplace("setstoptracebp", "setstoptracebp addr, add breakpoint for stop trace");
+    cmdDocs.emplace("settraceswi", "settraceswi swi, trace software interrupt");
+    cmdDocs.emplace("usepccountarray", "usepccountarray 0_or_1, record pc in trace");
+    cmdDocs.emplace("setmaxpccount", "setmaxpccount num, max pc count for save, def 10");
+    cmdDocs.emplace("startpccount", "startpccount or startpccount ix, start pc count immediately");
+    cmdDocs.emplace("stoppccount", "stoppccount or stoppccount ix, stop pc count immediately");
+    cmdDocs.emplace("clearpccount", "clearpccount, clear pc count info");
+    cmdDocs.emplace("storepccount", "storepccount, store current snapshot as last pc count info");
+    cmdDocs.emplace("keeppccount", "keeppccount, keep last and current pc count info");
+    cmdDocs.emplace("keepnewpccount", "keepnewpccount, keep that not in last pc count info");
+    cmdDocs.emplace("keepsamepccount", "keepsamepccount, keep that both in last and current pc count info");
+    cmdDocs.emplace("savepccount", "savepccount file, save result pc count info");
+    cmdDocs.emplace("cleartracebuffer", "cleartracebuffer");
+    cmdDocs.emplace("savetracebuffer", "savetracebuffer file, save trace buffer data");
+    cmdDocs.emplace("setsession", "setsession handle, set monitor session for software interrupt");
+    cmdDocs.emplace("clearmemscope", "clearmemscope, clear memory search scope");
+    cmdDocs.emplace("setmemscope", "setmemscope section_key, set memory search scope with section key (id or name)");
+    cmdDocs.emplace("setmemscopebegin", "setmemscopebegin addr, set memory search scope");
+    cmdDocs.emplace("setmemscopeend", "setmemscopeend addr, set memory search scope");
+    cmdDocs.emplace("setmempid", "setmempid pid, set memory search process id");
+    cmdDocs.emplace("setmemstep", "setmemstep num, set addr step for memory search");
+    cmdDocs.emplace("setmemsize", "setmemsize num, set data size for memory search");
+    cmdDocs.emplace("setmemrange", "setmemrange num, set data addr range for memory search");
+    cmdDocs.emplace("setmemcount", "setmemcount num, set max count for memory search");
+    cmdDocs.emplace("saveresult", "saveresult file, save result memory snapshot");
+    cmdDocs.emplace("savehistory", "savehistory file, save history memory snapshot");
+    cmdDocs.emplace("saverollback", "saverollback file, save rollback memory snapshot");
+    cmdDocs.emplace("dumpreg", "dumpreg, dump current register value of physics cores");
+    cmdDocs.emplace("dumpsession", "dumpsession, dump sessions info");
+    cmdDocs.emplace("listprocess", "listprocess, list processes info");
+    cmdDocs.emplace("loaddbgscp", "loaddbgscp, load debug/hook bytecode");
+    cmdDocs.emplace("pausedbgscp", "pausedbgscp, pause debug/hook bytecode");
+    cmdDocs.emplace("resumedbgscp", "resumedbgscp, resume debug/hook bytecode");
 }
 
 void DataAnalystWidget::ShowHelp(const std::string& filter)const {
@@ -917,10 +1211,25 @@ DataAnalystWidget::DataAnalystWidget(Core::System& system_, std::shared_ptr<Inpu
     BraceScriptInterpreter::Init(new BraceApiProvider(*this));
     InitCmdDocs();
 
+    if (UISettings::values.enable_local_dsl.GetValue()) {
+        localDslServer = std::make_unique<LocalDslServer>(
+            *this, UISettings::values.local_dsl_port.GetValue(), [this](std::string command) {
+                if (!updateTimer.isActive()) {
+                    updateTimer.start();
+                }
+                BraceScriptInterpreter::Exec(std::move(command));
+            });
+    }
+
     new QListWidgetItem(tr("[help command]:help filter, search commands or apis"), listWidget);
 }
 
+void DataAnalystWidget::StopLocalDslServer() {
+    localDslServer.reset();
+}
+
 DataAnalystWidget::~DataAnalystWidget() {
+    StopLocalDslServer();
     {
         std::scoped_lock lock{log_widget_mutex};
         if (log_widget == this) {
@@ -938,7 +1247,9 @@ void DataAnalystWidget::showEvent(QShowEvent* ev) {
 }
 
 void DataAnalystWidget::hideEvent(QHideEvent* ev) {
-    updateTimer.stop();
+    if (!localDslServer) {
+        updateTimer.stop();
+    }
 }
 
 void DataAnalystWidget::closeEvent(QCloseEvent* event) {
@@ -1629,6 +1940,10 @@ void DataAnalystWidget::SaveResultList(const std::string& file_path) const {
             of << pItem->text().toStdString() << std::endl;
         }
     }
+}
+
+void DataAnalystWidget::SaveScreenshot() {
+    mainWindow->CaptureScreenshot(false);
 }
 
 void DataAnalystWidget::StartGame() {

@@ -248,15 +248,17 @@ private:
 // A set of VTG compute pipelines for a single graphics pipeline that needs
 // VTG-as-Compute emulation.
 struct VtgPipelineSet {
+    VtgPipelineSet();
+    ~VtgPipelineSet();
+
     // VS converted to compute shader.
     std::unique_ptr<VtgComputePipeline> vs_compute;
 
     // GS converted to compute shader (may be null if no GS).
     std::unique_ptr<VtgComputePipeline> gs_compute;
 
-    // The passthrough graphics pipeline (passthrough VS + original FS).
-    // This is a regular GraphicsPipeline that reads from the VTG output SSBOs.
-    GraphicsPipeline* passthrough_pipeline{};
+    // The passthrough VS reads the VTG output SSBO, not regular vertex attributes.
+    std::unique_ptr<GraphicsPipeline> passthrough_pipeline;
 
     // Resource reservations used during shader compilation.
     Shader::VtgAsCompute::ResourceReservations reservations{};

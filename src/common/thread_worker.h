@@ -50,13 +50,8 @@ public:
                 while (!boost::this_thread::interruption_requested()) {
                     Task task;
                     {
-                        if (requests.empty()) {
-                            wait_condition.notify_all();
-                        }
                         std::unique_lock lock{queue_mutex};
-                        // Use boost condition_variable_any::wait as interruption point
-                        condition.wait(lock,
-                                       [this] { return !requests.empty(); });
+                        condition.wait(lock, [this] { return !requests.empty(); });
                         if (boost::this_thread::interruption_requested()) {
                             break;
                         }
@@ -68,20 +63,39 @@ public:
                     } else {
                         task();
                     }
-                    ++work_done;
+                    bool all_work_done;
+                    {
+                        std::scoped_lock lock{queue_mutex};
+                        all_work_done = ++work_done == work_scheduled;
+                    }
+                    if (all_work_done) {
+                        wait_condition.notify_all();
+                    }
                 }
             } catch (const boost::thread_interrupted&) {
                 // Thread was interrupted, fall through to cleanup
             }
-            ++workers_stopped;
+            {
+                std::scoped_lock lock{queue_mutex};
+                ++workers_stopped;
+            }
             wait_condition.notify_all();
         };
         threads.reserve(num_workers);
-        for (size_t i = 0; i < num_workers; ++i) {
-            boost::thread::attributes attrs;
-            attrs.set_stack_size(THREAD_STACK_SIZE);
-            threads.emplace_back(attrs, lambda);
+        try {
+            for (size_t i = 0; i < num_workers; ++i) {
+                boost::thread::attributes attrs;
+                attrs.set_stack_size(THREAD_STACK_SIZE);
+                threads.emplace_back(attrs, lambda);
+            }
+        } catch (...) {
+            StopWorkers();
+            throw;
         }
+    }
+
+    ~StatefulThreadWorker() {
+        StopWorkers();
     }
 
     StatefulThreadWorker& operator=(const StatefulThreadWorker&) = delete;
@@ -100,11 +114,7 @@ public:
     }
 
     void WaitForRequests(std::stop_token stop_token = {}) {
-        std::stop_callback callback(stop_token, [this] {
-            for (auto& thread : threads) {
-                thread.interrupt();
-            }
-        });
+        std::stop_callback callback(stop_token, [this] { InterruptWorkers(); });
         std::unique_lock lock{queue_mutex};
         wait_condition.wait(lock, [this] {
             return workers_stopped >= workers_queued || work_done >= work_scheduled;
@@ -112,14 +122,27 @@ public:
     }
 
 private:
+    void InterruptWorkers() {
+        for (auto& thread : threads) {
+            thread.interrupt();
+        }
+    }
+
+    void StopWorkers() {
+        InterruptWorkers();
+        for (auto& thread : threads) {
+            thread.join();
+        }
+    }
+
     std::queue<Task> requests;
     std::mutex queue_mutex;
     boost::condition_variable_any condition;
     boost::condition_variable_any wait_condition;
-    std::atomic<size_t> work_scheduled{};
-    std::atomic<size_t> work_done{};
-    std::atomic<size_t> workers_stopped{};
-    std::atomic<size_t> workers_queued{};
+    size_t work_scheduled{};
+    size_t work_done{};
+    size_t workers_stopped{};
+    const size_t workers_queued;
     std::string thread_name;
     std::vector<boost::thread> threads;
 };

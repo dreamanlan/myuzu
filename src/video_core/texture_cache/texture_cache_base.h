@@ -489,8 +489,8 @@ private:
     u64 modification_tick = 0;
     u64 frame_tick = 0;
 
-    Common::ThreadWorker texture_decode_worker{1, "TextureDecoder"};
     std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    Common::ThreadWorker texture_decode_worker{1, "TextureDecoder"};
 
     // Join caching
     boost::container::small_vector<ImageId, 4> join_overlap_ids;
