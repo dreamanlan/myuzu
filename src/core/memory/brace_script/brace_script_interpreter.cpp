@@ -228,7 +228,7 @@ public:
     using MessageQueue = std::queue<MessageArgs>;
 
 public:
-    virtual ~BraceScriptManager() {
+    ~BraceScriptManager() {
         if (nullptr != m_pBraceScript) {
             delete m_pBraceScript;
             m_pBraceScript = nullptr;
