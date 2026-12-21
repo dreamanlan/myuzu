@@ -304,6 +304,17 @@ void RasterizerVulkan::ReplaceSpirvShader(uint64_t hash, int stage, const std::v
     Core::g_MainThreadCaller.RequestLogToView(std::move(msg));
 }
 
+void RasterizerVulkan::ReplaceSpirvPipelineFragment(u64 pipeline_hash, u64 fragment_hash,
+                                                    const std::vector<u32>& code) {
+    const auto result =
+        pipeline_cache.ReplaceShader(fragment_hash, Shader::Stage::Fragment, code, pipeline_hash);
+    auto message = fmt::format(
+        "Vulkan SPIR-V pipeline {:#x} fragment {:#x}: {} replaced, {} rejected",
+        pipeline_hash, fragment_hash, result.replaced, result.rejected);
+    LOG_INFO(Render_Vulkan, "{}", message);
+    Core::g_MainThreadCaller.RequestLogToView(std::move(message));
+}
+
 template <typename Func>
 void RasterizerVulkan::PrepareDraw(bool indirect_draw, bool is_indexed, Func&& draw_func) {
     MICROPROFILE_SCOPE(Vulkan_Drawing);
@@ -395,6 +406,9 @@ void RasterizerVulkan::PrepareDraw(bool indirect_draw, bool is_indexed, Func&& d
     query_cache.CounterEnable(VideoCommon::QueryType::ZPassPixelCount64,
                               maxwell3d->regs.zpass_pixel_count_enable);
     draw_func(line_mode);
+    if (scheduler.HasSceneDrawCallback()) {
+        scheduler.FinishSceneDraw();
+    }
 }
 
 void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {

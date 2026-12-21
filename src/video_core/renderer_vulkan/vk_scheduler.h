@@ -18,6 +18,10 @@
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
+namespace Tegra {
+class MemoryManager;
+}
+
 namespace VideoCommon {
 template <typename Trait>
 class QueryCacheBase;
@@ -55,7 +59,8 @@ public:
 
     /// Requests to begin a renderpass.
     void RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_hash = 0,
-                           std::span<const SceneSampledImage> samples = {});
+                           std::span<const SceneSampledImage> samples = {},
+                           const Tegra::MemoryManager* scene_memory = nullptr);
 
     /// Requests the current execution context to be able to execute operations only allowed outside
     /// of a renderpass.
@@ -81,7 +86,8 @@ public:
         on_scene_pass_end = std::move(callback);
     }
 
-    using SceneSampleCallback = std::function<void(u64, std::span<const SceneSampledImage>)>;
+    using SceneSampleCallback = std::function<void(u64, std::span<const SceneSampledImage>,
+                                                   const Tegra::MemoryManager*)>;
     void SetSceneSampleCallback(SceneSampleCallback callback) {
         on_scene_sample = std::move(callback);
     }
@@ -102,6 +108,24 @@ public:
             on_scene_bindings(pipeline_hash, fragment_hash, vtg, line, samples);
         }
     }
+
+    using SceneDrawCallback = std::function<void(u32, size_t, u64, bool, bool, VkExtent2D,
+                                                 VkSampleCountFlagBits,
+                                                 std::span<const SceneColorAttachment>,
+                                                 std::span<const SceneSampledImage>)>;
+    void SetSceneDrawCallback(SceneDrawCallback callback) {
+        on_scene_draw = std::move(callback);
+    }
+    [[nodiscard]] bool HasSceneDrawCallback() const noexcept {
+        return static_cast<bool>(on_scene_draw);
+    }
+    [[nodiscard]] bool NeedsSceneBindings() const noexcept {
+        return HasSceneBindingCallback() || HasSceneDrawCallback();
+    }
+    void BeginSceneDraw(size_t pipeline_hash, u64 fragment_hash, bool vtg,
+                        std::span<const SceneSampledImage> bindings);
+    void FinishSceneDraw();
+    void SnapshotSceneDraw(const PresentImageSource& image, VkBuffer buffer);
 
     // Registers a callback to perform on queue submission.
     void RegisterOnSubmit(std::function<void()>&& func) {
@@ -255,7 +279,8 @@ private:
 
     void EndPendingOperations();
 
-    void EndRenderPass();
+    void RecordRenderPassBegin();
+    void EndRenderPass(bool notify_scene = true);
 
     void AcquireNewChunk();
 
@@ -281,6 +306,12 @@ private:
     ScenePassCallback on_scene_pass_end;
     SceneSampleCallback on_scene_sample;
     SceneBindingCallback on_scene_bindings;
+    SceneDrawCallback on_scene_draw;
+    u32 scene_draw_index{};
+    size_t scene_draw_pipeline{};
+    u64 scene_draw_fragment{};
+    bool scene_draw_vtg{};
+    bool scene_draw_pending{};
     std::array<SceneColorAttachment, 8> scene_attachments{};
     size_t num_scene_attachments{};
     VkSampleCountFlagBits scene_pass_samples{};

@@ -316,8 +316,9 @@ private:
             unique_samplers.insert(sampler_info);
         }
 
-        // Add SAMPLER descriptors
-        for (size_t i = 0; i < unique_samplers.size(); ++i) {
+        // The diagnostic sampler is appended so all existing shared bindings stay unchanged.
+        const size_t sampler_count = unique_samplers.size() + info.diagnostic_pooled_sampler.has_value();
+        for (size_t i = 0; i < sampler_count; ++i) {
             bindings.push_back({
                 .binding = binding,
                 .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
@@ -432,8 +433,11 @@ inline void PushImageDescriptorsPooled(TextureCache& texture_cache,
     // Collect unique samplers and their handles
     // Using std::map ensures keys are sorted, matching the Layout generation order
     std::map<Shader::TextureSamplerInfo, VkSampler> unique_samplers;
+    VkSampler diagnostic_sampler{};
 
     for (const auto& desc : info.texture_descriptors) {
+        const auto descriptor = static_cast<u32>(&desc - info.texture_descriptors.data());
+        const bool isolate = info.diagnostic_pooled_sampler == descriptor;
         auto& pool = texture_pools[{desc.type, desc.is_depth, desc.is_multisample}];
 
         Shader::TextureSamplerInfo sampler_info{};
@@ -451,18 +455,27 @@ inline void PushImageDescriptorsPooled(TextureCache& texture_cache,
             pool.push_back(vk_image_view);
             rescaling.PushTexture(texture_cache.IsRescaling(image_view));
 
-            // Collect sampler handle (only once per key, using the first occurrence)
-            if (unique_samplers.find(sampler_info) == unique_samplers.end()) {
+            const auto [entry, inserted] = unique_samplers.try_emplace(sampler_info);
+            if (inserted || isolate || scene_samples) {
                 const Sampler& sampler{texture_cache.GetSampler(sampler_id)};
                 const bool use_fallback_sampler{sampler.HasAddedAnisotropy() &&
                                                 !image_view.SupportsAnisotropy()};
-                unique_samplers[sampler_info] = use_fallback_sampler ?
-                    sampler.HandleWithDefaultAnisotropy() : sampler.Handle();
-            }
-            if (scene_samples) {
-                const auto descriptor = static_cast<u32>(&desc - info.texture_descriptors.data());
-                scene_samples->push_back(image_view.DescribeSceneSample(
-                    desc.type, vk_image_view, unique_samplers.at(sampler_info), descriptor, index));
+                const VkSampler own_sampler = use_fallback_sampler
+                                                  ? sampler.HandleWithDefaultAnisotropy()
+                                                  : sampler.Handle();
+                if (inserted) {
+                    entry->second = own_sampler;
+                }
+                if (isolate) {
+                    diagnostic_sampler = own_sampler;
+                }
+                if (scene_samples) {
+                    auto sample = image_view.DescribeSceneSample(
+                        desc.type, vk_image_view, isolate ? diagnostic_sampler : entry->second,
+                        descriptor, index);
+                    sample.unpooled_sampler = own_sampler;
+                    scene_samples->push_back(sample);
+                }
             }
         }
     }
@@ -485,6 +498,9 @@ inline void PushImageDescriptorsPooled(TextureCache& texture_cache,
     // Add unique samplers (must match AddPooledTextures order)
     for (const auto& [key, sampler] : unique_samplers) {
         guest_descriptor_queue.AddSampler(stage, binding++, sampler);
+    }
+    if (info.diagnostic_pooled_sampler) {
+        guest_descriptor_queue.AddSampler(stage, binding++, diagnostic_sampler);
     }
 
     // Add storage images (must match Add order)

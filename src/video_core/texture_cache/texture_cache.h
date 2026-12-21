@@ -3,10 +3,13 @@
 
 #pragma once
 
+#include <array>
+#include <string_view>
 #include <unordered_set>
 #include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
+#include "common/logging/log.h"
 #include "common/settings.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dirty_flags.h"
@@ -26,6 +29,34 @@ using VideoCore::Surface::GetFormatType;
 using VideoCore::Surface::PixelFormat;
 using VideoCore::Surface::SurfaceType;
 using namespace Common::Literals;
+
+namespace TextureTrace {
+inline std::string FirstFour(const u8* data, std::string_view unavailable) {
+    return data ? fmt::format("{:02x}{:02x}{:02x}{:02x}", data[0], data[1], data[2], data[3])
+                : std::string{unavailable};
+}
+
+inline void LogCopy(std::string_view path, const ImageBase& dst, const ImageBase& src,
+                    std::span<const ImageCopy> copies, u64 frame) {
+    if (!Contains(dst.gpu_addr, dst.guest_size_bytes) &&
+        !Contains(src.gpu_addr, src.guest_size_bytes)) {
+        return;
+    }
+    for (const auto& copy : copies) {
+        LOG_INFO(HW_GPU, "texturetrace copy path={} frame={} "
+                        "src={:#x}/{:#x} fmt={} flags={:#x} tick={} mip={} layer={} xy={},{} "
+                        "dst={:#x}/{:#x} fmt={} flags={:#x} tick={} mip={} layer={} xy={},{} "
+                        "extent={}x{}x{}",
+                 path, frame, src.gpu_addr, src.cpu_addr, static_cast<u32>(src.info.format),
+                 static_cast<u32>(src.flags), src.modification_tick, copy.src_subresource.base_level,
+                 copy.src_subresource.base_layer, copy.src_offset.x, copy.src_offset.y, dst.gpu_addr,
+                 dst.cpu_addr, static_cast<u32>(dst.info.format), static_cast<u32>(dst.flags),
+                 dst.modification_tick, copy.dst_subresource.base_level,
+                 copy.dst_subresource.base_layer, copy.dst_offset.x, copy.dst_offset.y,
+                 copy.extent.width, copy.extent.height, copy.extent.depth);
+    }
+}
+} // namespace TextureTrace
 
 template <class P>
 TextureCache<P>::TextureCache(Runtime& runtime_, Tegra::MaxwellDeviceMemoryManager& device_memory_)
@@ -1074,27 +1105,72 @@ template <typename StagingBuffer>
 void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) {
     const std::span<u8> mapped_span = staging.mapped_span;
     const GPUVAddr gpu_addr = image.gpu_addr;
+    const bool trace = TextureTrace::Contains(gpu_addr, 1);
+    std::string guest;
+    if (trace && image.guest_size_bytes >= 4) {
+        const auto backing = gpu_memory->GpuToCpuAddress(gpu_addr);
+        guest = backing && *backing == image.cpu_addr
+                    ? TextureTrace::FirstFour(gpu_memory->GetSpan(gpu_addr, 4), "no_span")
+                    : "no_matching_backing";
+    }
+    const auto log_upload = [&](std::string_view path, const u8* input, const u8* mapped) {
+        LOG_INFO(HW_GPU, "texturetrace upload path={} frame={} channel={} addr={:#x} backing={:#x} "
+                        "size={}x{}x{} fmt={} flags={:#x} tick={} guest={} input={} staging={}",
+                 path, frame_tick, gpu_memory->GetID(), gpu_addr, image.cpu_addr,
+                 image.info.size.width, image.info.size.height, image.info.size.depth,
+                 static_cast<u32>(image.info.format), static_cast<u32>(image.flags),
+                 image.modification_tick, guest.empty() ? "too_small" : guest,
+                 TextureTrace::FirstFour(input, "unavailable"),
+                 TextureTrace::FirstFour(mapped, "unavailable"));
+    };
+    const auto log_copy_upload = [&](std::string_view path, const u8* input,
+                                     std::span<const BufferImageCopy> copies) {
+        const auto base = std::ranges::find_if(copies, [](const auto& copy) {
+            return copy.image_subresource.base_level == 0 &&
+                   copy.image_subresource.base_layer == 0 && copy.image_offset == Offset3D{};
+        });
+        const u8* mapped = nullptr;
+        if (base != copies.end() && base->buffer_size >= 4 &&
+            base->buffer_offset <= mapped_span.size() &&
+            mapped_span.size() - base->buffer_offset >= 4) {
+            mapped = mapped_span.data() + base->buffer_offset;
+        }
+        log_upload(path, input, mapped);
+    };
 
     if (True(image.flags & ImageFlagBits::AcceleratedUpload) && image.CanGpuAccelerate()) {
         gpu_memory->ReadBlock(gpu_addr, mapped_span.data(), mapped_span.size_bytes(),
                               VideoCommon::CacheType::NoTextureCache);
         const auto uploads = FullUploadSwizzles(image.info);
+        if (trace) {
+            log_upload("accelerated_raw", nullptr, mapped_span.size() >= 4 ? mapped_span.data() : nullptr);
+        }
         runtime.AccelerateImageUpload(image, staging, uploads);
         return;
     }
 
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(
         *gpu_memory, gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+    const u8* input = trace && swizzle_data.size() >= 4 && image.info.type != ImageType::Linear
+                          ? swizzle_data.data()
+                          : nullptr;
 
     if (True(image.flags & ImageFlagBits::Converted)) {
         unswizzle_data_buffer.resize_destructive(image.unswizzled_size_bytes);
         auto copies =
             UnswizzleImage(*gpu_memory, gpu_addr, image.info, swizzle_data, unswizzle_data_buffer);
         ConvertImage(unswizzle_data_buffer, image.info, mapped_span, copies);
+        if (trace) {
+            log_copy_upload("converted", input, copies);
+        }
         image.UploadMemory(staging, copies);
     } else {
         const auto copies =
             UnswizzleImage(*gpu_memory, gpu_addr, image.info, swizzle_data, mapped_span);
+        if (trace) {
+            log_copy_upload(image.info.type == ImageType::Linear ? "linear" : "unswizzle",
+                            input, copies);
+        }
         image.UploadMemory(staging, copies);
     }
 }
@@ -1562,6 +1638,14 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         Image& overlap = slot_images[copy_object.id];
         if (copy_object.is_alias) {
             if (!overlap.IsSafeDownload()) {
+                if (TextureTrace::Contains(new_image.gpu_addr, new_image.guest_size_bytes) ||
+                    TextureTrace::Contains(overlap.gpu_addr, overlap.guest_size_bytes)) {
+                    LOG_INFO(HW_GPU, "texturetrace join_skip frame={} src={:#x}/{:#x} fmt={} "
+                                    "flags={:#x} tick={} dst={:#x}/{:#x}",
+                             frame_tick, overlap.gpu_addr, overlap.cpu_addr,
+                             static_cast<u32>(overlap.info.format), static_cast<u32>(overlap.flags),
+                             overlap.modification_tick, new_image.gpu_addr, new_image.cpu_addr);
+                }
                 continue;
             }
             const auto alias_pointer = join_alias_indices.find(copy_object.id);
@@ -1580,6 +1664,7 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             const u32 up_scale = can_rescale ? resolution.up_scale : 1;
             const u32 down_shift = can_rescale ? resolution.down_shift : 0;
             auto copies = MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
+            TextureTrace::LogCopy("join_overlap", new_image, overlap, copies, frame_tick);
             if (overlap.info.num_samples != new_image.info.num_samples) {
                 runtime.CopyImageMSAA(new_image, overlap, std::move(copies));
             } else {
@@ -2423,18 +2508,23 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
     if (src_format_type == dst_format_type && otherConditionChecked) {
         if constexpr (HAS_EMULATED_COPIES) {
             if (!runtime.CanImageBeCopied(dst, src)) {
+                TextureTrace::LogCopy("emulated", dst, src, copies, frame_tick);
                 return runtime.EmulateCopyImage(dst, src, copies);
             }
         }
+        TextureTrace::LogCopy("direct", dst, src, copies, frame_tick);
         return runtime.CopyImage(dst, src, copies);
     }
     if (dst.info.type != ImageType::e2D || src.info.type != ImageType::e2D) {
+        TextureTrace::LogCopy("skipped_non_2d", dst, src, copies, frame_tick);
         LOG_WARNING(Render_Vulkan, "Unimplemented format copy for non-2D images");
         return;
     }
     if (runtime.ShouldReinterpret(dst, src)) {
+        TextureTrace::LogCopy("reinterpret", dst, src, copies, frame_tick);
         return runtime.ReinterpretImage(dst, src, copies);
     }
+    TextureTrace::LogCopy("convert", dst, src, copies, frame_tick);
     for (const ImageCopy& copy : copies) {
         UNIMPLEMENTED_IF(copy.dst_subresource.num_layers != 1);
         UNIMPLEMENTED_IF(copy.src_subresource.num_layers != 1);

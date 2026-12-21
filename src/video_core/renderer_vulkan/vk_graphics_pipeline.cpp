@@ -584,7 +584,7 @@ void GraphicsPipeline::ConfigureImpl(bool is_indexed, bool line_mode) {
     RescalingPushConstant rescaling;
     RenderAreaPushConstant render_area;
     std::vector<SceneSampledImage> scene_samples;
-    const bool trace_samples = scheduler.HasSceneBindingCallback();
+    const bool trace_samples = scheduler.NeedsSceneBindings();
     const VideoCommon::SamplerId* samplers_it{samplers.data()};
     const VideoCommon::ImageViewInOut* views_it{views.data()};
     const auto prepare_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
@@ -863,7 +863,7 @@ void GraphicsPipeline::ConfigureVtgPassthrough(VkBuffer vtg_ssbo, VkDeviceSize v
         PushImageDescriptors(texture_cache, guest_descriptor_queue, device,
                              static_cast<int>(stage), stage_infos[stage], rescaling,
                              samplers_it, views_it,
-                             scheduler.HasSceneBindingCallback() ? &scene_samples : nullptr);
+                             scheduler.NeedsSceneBindings() ? &scene_samples : nullptr);
         const auto& info{stage_infos[stage]};
         if (g_dbg_render_crash_log) {
             // Log FS texture VkImageView handles for crash investigation
@@ -907,7 +907,11 @@ void GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                                      const RenderAreaPushConstant& render_area, bool line_mode,
                                      std::span<const SceneSampledImage> scene_samples, bool vtg) {
     const auto fragment_hash = key.unique_hashes[static_cast<size_t>(Shader::Stage::Fragment) + 1];
-    scheduler.RequestRenderpass(texture_cache.GetFramebuffer(), fragment_hash, scene_samples);
+    scheduler.RequestRenderpass(texture_cache.GetFramebuffer(), fragment_hash, scene_samples,
+                                gpu_memory);
+    if (scheduler.HasSceneDrawCallback()) {
+        scheduler.BeginSceneDraw(key.Hash(), fragment_hash, vtg, scene_samples);
+    }
     if (scheduler.HasSceneBindingCallback()) {
         scheduler.TraceSceneBindings(key.Hash(), fragment_hash, vtg, line_mode, scene_samples);
     }

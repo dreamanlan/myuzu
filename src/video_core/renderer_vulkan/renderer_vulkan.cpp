@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -22,8 +23,10 @@
 #include "common/settings.h"
 #include "common/stb.h"
 #include "core/frontend/graphics_context.h"
+#include "shader_recompiler/shader_info.h"
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
+#include "video_core/memory_manager.h"
 #include "video_core/present.h"
 #include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/present/window_adapt_pass.h"
@@ -172,6 +175,8 @@ struct RendererVulkan::SceneDiagnostic {
     static constexpr u32 Active = 0xffffffffU;
     static constexpr u32 Reserved = Active - 1;
     static constexpr u32 MaxPasses = 2048;
+    static constexpr u32 MaxDraws = 8;
+    static constexpr u32 MaxDrawRows = 4096;
     static constexpr size_t MaxImages = 12;
     static constexpr u32 MaxBindingPasses = 32;
     static constexpr u32 MaxConfigurationsPerPass = 32;
@@ -184,6 +189,7 @@ struct RendererVulkan::SceneDiagnostic {
         vk::Buffer buffer;
         GPUVAddr address{};
         u32 pass{};
+        size_t raw_volume_bytes{};
     };
 
     std::filesystem::path directory;
@@ -192,12 +198,17 @@ struct RendererVulkan::SceneDiagnostic {
     std::string binding_rows;
     std::vector<Readback> readbacks;
     std::optional<Readback> sample_readback;
+    std::optional<std::array<u8, 4>> sample_guest_texel;
     std::string sample_result;
     u32 first_pass{};
     u32 pass_count{};
     u32 configurations_in_pass{};
     u32 binding_count{};
     u32 skipped_configurations{};
+    u32 selected_draw_pass{};
+    u32 draw_anchor{};
+    u32 draw_rows{};
+    bool draw_mode{};
     VkDeviceSize bytes{};
 };
 
@@ -250,6 +261,8 @@ RendererVulkan::RendererVulkan(Core::Frontend::EmuWindow& emu_window,
 
 RendererVulkan::~RendererVulkan() {
     if (scene_diagnostic) {
+        scheduler.SetSceneDrawCallback({});
+        scheduler.SetSceneSampleCallback({});
         scheduler.SetSceneBindingCallback({});
         scheduler.SetScenePassCallback({});
         scheduler.WaitWorker();
@@ -336,7 +349,26 @@ bool RendererVulkan::RequestSceneDiagnostic(u32 first_pass, u64 fragment_hash, u
     }
     scene_diagnostic_fragment_hash = fragment_hash;
     scene_diagnostic_descriptor = descriptor;
+    scene_diagnostic_first_draw = 0;
     scene_diagnostic_request.store(first_pass, std::memory_order_release);
+    return true;
+}
+
+bool RendererVulkan::RequestDrawDiagnostic(u32 pass, u64 fragment_hash, u32 first_draw,
+                                           u32 count, u32 slot, u32 texture_descriptor) {
+    u32 expected = 0;
+    if ((pass == 0) == (fragment_hash == 0) || pass > SceneDiagnostic::MaxPasses ||
+        first_draw == 0 || count > SceneDiagnostic::MaxDraws || slot >= 8 ||
+        !scene_diagnostic_request.compare_exchange_strong(expected, SceneDiagnostic::Reserved,
+                                                          std::memory_order_acquire)) {
+        return false;
+    }
+    scene_diagnostic_fragment_hash = fragment_hash;
+    scene_diagnostic_descriptor = slot;
+    scene_diagnostic_first_draw = first_draw;
+    scene_diagnostic_draw_count = count;
+    scene_diagnostic_draw_texture = texture_descriptor;
+    scene_diagnostic_request.store(pass ? pass : 1, std::memory_order_release);
     return true;
 }
 
@@ -352,9 +384,16 @@ void RendererVulkan::BeginSceneDiagnostic(u32 first_pass) {
     scene_diagnostic = std::make_unique<SceneDiagnostic>();
     auto& capture = *scene_diagnostic;
     capture.directory = directory;
-    capture.prefix = fmt::format("scenediag_{}", stamp);
+    capture.draw_mode = scene_diagnostic_first_draw != 0;
+    capture.prefix = fmt::format("{}_{}", capture.draw_mode ? "drawdiag" : "scenediag", stamp);
     capture.first_pass = first_pass;
     capture.readbacks.reserve(SceneDiagnostic::MaxImages);
+    if (capture.draw_mode) {
+        BeginDrawDiagnostic(capture, first_pass, scene_diagnostic_fragment_hash,
+                            scene_diagnostic_first_draw, scene_diagnostic_draw_count,
+                            scene_diagnostic_descriptor, scene_diagnostic_draw_texture);
+        return;
+    }
     capture.manifest = fmt::format("first_pass={}\npass\tslot\tdepth\tsamples\taddress\timage\t"
                                    "storage\tview\twidth\theight\tmip\tlayer\tpreview\n", first_pass);
     scheduler.SetScenePassCallback([this, &capture](VkExtent2D area, VkSampleCountFlagBits samples,
@@ -415,7 +454,8 @@ void RendererVulkan::BeginSceneDiagnostic(u32 first_pass) {
         capture.sample_result = fmt::format("sample_target={:#x} descriptor={} element=0\n",
                                             target, descriptor);
         scheduler.SetSceneSampleCallback([this, &capture, target, descriptor](
-                                              u64 fragment_hash, auto samples) {
+                                              u64 fragment_hash, auto samples,
+                                              const Tegra::MemoryManager* scene_memory) {
             const u32 pass = capture.pass_count + 1;
             if (capture.sample_readback || fragment_hash != target || pass < capture.first_pass ||
                 pass > SceneDiagnostic::MaxPasses ||
@@ -433,20 +473,32 @@ void RendererVulkan::BeginSceneDiagnostic(u32 first_pass) {
                 .image = sample.image,
                 .storage_format = sample.storage_format,
                 .view_format = sample.view_format,
-                .extent = sample.extent,
+                .extent = {sample.extent.width, sample.extent.height},
                 .mip = sample.range.baseMipLevel,
                 .layer = sample.range.baseArrayLayer,
                 .can_download = sample.can_download,
             };
-            const auto bytes = static_cast<VkDeviceSize>(image.extent.width) * image.extent.height *
-                               DiagnosticPixelSize(image.storage_format);
+            const auto bytes = static_cast<VkDeviceSize>(sample.extent.width) * sample.extent.height *
+                               sample.extent.depth * DiagnosticPixelSize(image.storage_format);
             const auto report = [&](std::string_view status) {
                 fmt::format_to(std::back_inserter(capture.sample_result),
                                "sample_before_pass={} address={:#x} image={} view={} "
-                               "storage={} view_format={} size={}x{} mip={} layer={} status={}\n",
+                               "storage={} view_format={} size={}x{} mip={} layer={} status={} depth={}\n",
                                pass, sample.address, fmt::ptr(image.image), fmt::ptr(sample.view),
                                static_cast<int>(image.storage_format), static_cast<int>(image.view_format),
-                               image.extent.width, image.extent.height, image.mip, image.layer, status);
+                               image.extent.width, image.extent.height, image.mip, image.layer, status,
+                               sample.extent.depth);
+                fmt::format_to(std::back_inserter(capture.sample_result),
+                               "sample_components_vk_rgba={},{},{},{}\n",
+                               static_cast<int>(sample.components.r),
+                               static_cast<int>(sample.components.g),
+                               static_cast<int>(sample.components.b),
+                               static_cast<int>(sample.components.a));
+                fmt::format_to(std::back_inserter(capture.sample_result),
+                               "sample_guest_format={} view_mip_count={} sampler={} "
+                               "unpooled_sampler={}\n",
+                               sample.guest_format, sample.range.levelCount,
+                               fmt::ptr(sample.sampler), fmt::ptr(sample.unpooled_sampler));
             };
             if (!image.can_download || !image.image || !bytes) {
                 report("unsupported");
@@ -470,14 +522,41 @@ void RendererVulkan::BeginSceneDiagnostic(u32 first_pass) {
                 report("allocation_failed");
                 return;
             }
-            const auto name = fmt::format("{}_p{:04}_fs{}.png", capture.prefix, pass, descriptor);
-            report(name);
-            capture.sample_readback.emplace(
-                SceneDiagnostic::Readback{name, image, std::move(buffer), sample.address, pass});
+            const bool volume = sample.texture_type == static_cast<u32>(Shader::TextureType::Color3D);
+            const auto name = fmt::format("{}_p{:04}_fs{}.{}", capture.prefix, pass, descriptor,
+                                          volume ? "bin" : "png");
+            report(volume ? "scheduled_raw_volume" : name);
+            capture.sample_readback.emplace(SceneDiagnostic::Readback{
+                name, image, std::move(buffer), sample.address, pass,
+                volume ? static_cast<size_t>(bytes) : 0});
+            if (!sample.guest_texel_comparable) {
+                capture.sample_result += "sample_guest_status=not_comparable\n";
+            } else {
+                fmt::format_to(std::back_inserter(capture.sample_result),
+                               "sample_guest_cached_backing={:#x} cpu_modified={} gpu_modified={} "
+                               "aliases={} modification_tick={}\n",
+                               sample.guest_backing, sample.cpu_modified, sample.gpu_modified,
+                               sample.alias_count, sample.modification_tick);
+                if (!scene_memory) {
+                    capture.sample_result += "sample_guest_status=no_channel_memory\n";
+                } else if (const auto backing = scene_memory->GpuToCpuAddress(sample.address);
+                           !backing) {
+                    capture.sample_result += "sample_guest_status=unmapped\n";
+                } else if (*backing != sample.guest_backing) {
+                    fmt::format_to(std::back_inserter(capture.sample_result),
+                                   "sample_guest_status=backing_mismatch mapped_backing={:#x}\n",
+                                   *backing);
+                } else if (const auto* texel = scene_memory->GetSpan(sample.address, 4)) {
+                    capture.sample_guest_texel = {texel[0], texel[1], texel[2], texel[3]};
+                    capture.sample_result += "sample_guest_status=read\n";
+                } else {
+                    capture.sample_result += "sample_guest_status=no_contiguous_backing\n";
+                }
+            }
             capture.bytes += bytes;
-            scheduler.Record([image, buffer = *capture.sample_readback->buffer](vk::CommandBuffer cmdbuf) {
-                DownloadColorImage(cmdbuf, image.image, buffer,
-                                   {image.extent.width, image.extent.height, 1}, image.mip, image.layer);
+            scheduler.Record([image, extent = sample.extent, buffer = *capture.sample_readback->buffer](
+                                 vk::CommandBuffer cmdbuf) {
+                DownloadColorImage(cmdbuf, image.image, buffer, extent, image.mip, image.layer);
             });
         });
     }
@@ -515,11 +594,203 @@ void RendererVulkan::BeginSceneDiagnostic(u32 first_pass) {
     });
 }
 
+void RendererVulkan::BeginDrawDiagnostic(SceneDiagnostic& capture, u32 wanted_pass, u64 hash,
+                                        u32 first, u32 count, u32 slot, u32 texture_descriptor) {
+    capture.manifest = fmt::format("target_pass={} target_fragment={:#x} first_draw={} count={} slot={}\n"
+                                  "kind\tpass\tdraw\tpipeline\tfragment\tpath\n",
+                                  hash ? 0 : wanted_pass, hash, first, count, slot);
+    scheduler.SetScenePassCallback([&capture](VkExtent2D, VkSampleCountFlagBits, bool, auto) {
+        ++capture.pass_count;
+    });
+    scheduler.SetSceneDrawCallback([this, &capture, wanted_pass, hash, first, count, slot,
+                                    texture_descriptor](
+                                       u32 draw, size_t pipeline, u64 fragment, bool vtg,
+                                       bool after, VkExtent2D area, VkSampleCountFlagBits samples,
+                                       std::span<const SceneColorAttachment> attachments,
+                                       std::span<const SceneSampledImage> bindings) {
+        const u32 pass = capture.pass_count + 1;
+        if (pass > SceneDiagnostic::MaxPasses) {
+            return;
+        }
+        if (!after && capture.selected_draw_pass == 0 &&
+            (hash ? hash == fragment : wanted_pass == pass)) {
+            capture.selected_draw_pass = pass;
+            capture.draw_anchor = hash ? draw : 1;
+        }
+        if (capture.selected_draw_pass != pass) {
+            return;
+        }
+        if (!after && capture.draw_rows < SceneDiagnostic::MaxDrawRows) {
+            fmt::format_to(std::back_inserter(capture.manifest),
+                           "draw\t{}\t{}\t{:#x}\t{:#x}\t{}\n", pass, draw, pipeline, fragment,
+                           vtg ? "vtg_passthrough" : "graphics");
+            ++capture.draw_rows;
+        }
+        const u32 relative_draw = draw - capture.draw_anchor + 1;
+        if (!after && relative_draw >= first && relative_draw - first < std::max(count, 1U)) {
+            for (const auto& binding : bindings) {
+                fmt::format_to(std::back_inserter(capture.manifest),
+                               "binding pass={} draw={} descriptor={} element={} address={:#x} "
+                               "image={} view={} sampler={} own_sampler={} storage={} format={} "
+                               "size={}x{}x{} mip={}+{} layer={}+{}\n",
+                               pass, draw, binding.descriptor, binding.element, binding.address,
+                               fmt::ptr(binding.image), fmt::ptr(binding.view),
+                               fmt::ptr(binding.sampler), fmt::ptr(binding.unpooled_sampler),
+                               static_cast<int>(binding.storage_format),
+                               static_cast<int>(binding.view_format), binding.extent.width,
+                               binding.extent.height, binding.extent.depth,
+                               binding.range.baseMipLevel, binding.range.levelCount,
+                               binding.range.baseArrayLayer, binding.range.layerCount);
+                if (binding.descriptor != texture_descriptor || binding.element != 0) {
+                    continue;
+                }
+                const auto name = fmt::format("{}_p{:04}_d{:05}_fs{}_mip{}.bin", capture.prefix,
+                                              pass, draw, texture_descriptor,
+                                              binding.range.baseMipLevel);
+                const PresentImageSource source{
+                    binding.image, binding.storage_format, binding.view_format,
+                    {binding.extent.width, binding.extent.height}, binding.range.baseMipLevel,
+                    binding.range.baseArrayLayer, binding.can_download};
+                const auto bytes = static_cast<VkDeviceSize>(source.extent.width) *
+                                   source.extent.height * DiagnosticPixelSize(source.storage_format);
+                const bool aliases_attachment = std::ranges::any_of(attachments, [&](const auto& a) {
+                    return a.source.image == binding.image;
+                });
+                std::string_view status = "unsupported";
+                if (binding.texture_type == static_cast<u32>(Shader::TextureType::Color2D) &&
+                    source.can_download && source.image && bytes && !aliases_attachment) {
+                    status = "outside_budget";
+                    if (bytes <= SceneDiagnostic::MaxBytes - capture.bytes) {
+                        vk::Buffer buffer;
+                        try {
+                            buffer = CreateWrappedBuffer(memory_allocator, bytes, MemoryUsage::Download);
+                        } catch (const vk::Exception& error) {
+                            if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
+                                throw;
+                            }
+                        }
+                        status = "allocation_failed";
+                        if (buffer) {
+                            capture.readbacks.push_back({name, source, std::move(buffer),
+                                                         binding.address, pass, static_cast<size_t>(bytes)});
+                            capture.bytes += bytes;
+                            scheduler.SnapshotSceneDraw(source, *capture.readbacks.back().buffer);
+                            status = name;
+                        }
+                    }
+                }
+                fmt::format_to(std::back_inserter(capture.manifest),
+                               "texture pass={} draw={} descriptor={} address={:#x} bytes={} status={}\n",
+                               pass, draw, texture_descriptor, binding.address, bytes, status);
+            }
+        }
+        if (!count || relative_draw < first || relative_draw - first >= count ||
+            (!after && relative_draw != first)) {
+            return;
+        }
+        const auto name = fmt::format("{}_p{:04}_d{:05}_{}_rt{}.png", capture.prefix, pass, draw,
+                                      after ? "after" : "before", slot);
+        const auto report = [&](std::string_view status) {
+            fmt::format_to(std::back_inserter(capture.manifest),
+                           "snapshot pass={} draw={} phase={} status={}\n", pass, draw,
+                           after ? "after" : "before", status);
+        };
+        const auto attachment = std::ranges::find_if(attachments, [slot](const auto& item) {
+            return item.slot == slot;
+        });
+        if (attachment == attachments.end() || samples != VK_SAMPLE_COUNT_1_BIT) {
+            report("missing_slot_or_multisampled");
+            return;
+        }
+        auto image = attachment->source;
+        image.extent.width = std::min(image.extent.width, area.width);
+        image.extent.height = std::min(image.extent.height, area.height);
+        const auto bytes = static_cast<VkDeviceSize>(image.extent.width) * image.extent.height *
+                           DiagnosticPixelSize(image.storage_format);
+        if (!image.can_download || !image.image || !bytes) {
+            report("unsupported_attachment");
+            return;
+        }
+        if (bytes > SceneDiagnostic::MaxBytes - capture.bytes) {
+            report("outside_budget");
+            return;
+        }
+        vk::Buffer buffer;
+        try {
+            buffer = CreateWrappedBuffer(memory_allocator, bytes, MemoryUsage::Download);
+        } catch (const vk::Exception& error) {
+            if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
+        }
+        if (!buffer) {
+            report("allocation_failed");
+            return;
+        }
+        fmt::format_to(std::back_inserter(capture.manifest),
+                       "attachment draw={} phase={} address={:#x} image={} storage={} view={} "
+                       "size={}x{} mip={} layer={}\n", draw, after ? "after" : "before",
+                       attachment->address, fmt::ptr(image.image), static_cast<int>(image.storage_format),
+                       static_cast<int>(image.view_format), image.extent.width, image.extent.height,
+                       image.mip, image.layer);
+        capture.readbacks.push_back({name, image, std::move(buffer), attachment->address, pass});
+        capture.bytes += bytes;
+        scheduler.SnapshotSceneDraw(image, *capture.readbacks.back().buffer);
+        report(name);
+    });
+}
+
+void RendererVulkan::FinishDrawDiagnostic(SceneDiagnostic& capture,
+                                         std::span<const PresentLayerSource> sources) {
+    scheduler.RequestOutsideRenderPassOperationContext();
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto& image = sources[i].source;
+        const auto bytes = static_cast<VkDeviceSize>(image.extent.width) * image.extent.height *
+                           DiagnosticPixelSize(image.storage_format);
+        const auto name = fmt::format("{}_layer{}_source.png", capture.prefix, i);
+        if (!image.can_download || !image.image || !bytes ||
+            bytes > SceneDiagnostic::MaxBytes - capture.bytes) {
+            fmt::format_to(std::back_inserter(capture.manifest),
+                           "display_layer={} status=unsupported_or_budget\n", i);
+            continue;
+        }
+        vk::Buffer buffer;
+        try {
+            buffer = CreateWrappedBuffer(memory_allocator, bytes, MemoryUsage::Download);
+        } catch (const vk::Exception& error) {
+            if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
+        }
+        if (!buffer) {
+            fmt::format_to(std::back_inserter(capture.manifest),
+                           "display_layer={} status=allocation_failed\n", i);
+            continue;
+        }
+        capture.readbacks.push_back({name, image, std::move(buffer)});
+        capture.bytes += bytes;
+        scheduler.Record([image, buffer = *capture.readbacks.back().buffer](vk::CommandBuffer cmd) {
+            DownloadColorImage(cmd, image.image, buffer,
+                               {image.extent.width, image.extent.height, 1}, image.mip, image.layer);
+        });
+        fmt::format_to(std::back_inserter(capture.manifest), "display_layer={} status={}\n", i, name);
+    }
+    fmt::format_to(std::back_inserter(capture.manifest),
+                   "selected_pass={} anchor_draw={} draw_rows={} draw_row_limit={}\n",
+                   capture.selected_draw_pass, capture.draw_anchor, capture.draw_rows,
+                   SceneDiagnostic::MaxDrawRows);
+}
+
 void RendererVulkan::FinishSceneDiagnostic(std::span<const PresentLayerSource> sources) {
+    scheduler.SetSceneDrawCallback({});
     scheduler.SetSceneSampleCallback({});
     scheduler.SetSceneBindingCallback({});
     scheduler.SetScenePassCallback({});
     auto& capture = *scene_diagnostic;
+    if (capture.draw_mode) {
+        FinishDrawDiagnostic(capture, sources);
+    }
+    const auto* command = capture.draw_mode ? "drawdiag" : "scenediag";
     if (!capture.readbacks.empty() || capture.sample_readback) {
         scheduler.Finish();
     }
@@ -531,13 +802,57 @@ void RendererVulkan::FinishSceneDiagnostic(std::span<const PresentLayerSource> s
                        source.source.mip, source.source.layer, source.source.extent.width,
                        source.source.extent.height);
     }
+    const auto save_raw = [&](SceneDiagnostic::Readback& entry) {
+        entry.buffer.Invalidate();
+        const auto data = entry.buffer.Mapped();
+        const auto path = capture.directory / entry.name;
+        if (data.size() >= entry.raw_volume_bytes) {
+            std::ofstream output(path, std::ios::binary);
+            output.write(reinterpret_cast<const char*>(data.data()),
+                         static_cast<std::streamsize>(entry.raw_volume_bytes));
+            output.close();
+            if (output) {
+                return true;
+            }
+        }
+        LOG_ERROR(Render_Vulkan, "{}: cannot write {}", command, Common::FS::PathToUTF8String(path));
+        return false;
+    };
     for (auto& entry : capture.readbacks) {
-        SavePresentDiagnosticImage(capture.directory / entry.name, entry.image, entry.buffer,
-                                   "scenediag");
+        if (entry.raw_volume_bytes != 0) {
+            if (!save_raw(entry)) {
+                fmt::format_to(std::back_inserter(capture.manifest), "texture_write_failed={}\n",
+                               entry.name);
+            }
+        } else {
+            SavePresentDiagnosticImage(capture.directory / entry.name, entry.image, entry.buffer,
+                                       command);
+        }
     }
-    if (auto& sample = capture.sample_readback; sample) {
+    if (auto& sample = capture.sample_readback; sample && sample->raw_volume_bytes != 0) {
+        if (save_raw(*sample)) {
+            fmt::format_to(std::back_inserter(capture.sample_result),
+                           "sample_raw_volume={} bytes={} order=x_fastest_then_y_then_z\n",
+                           sample->name, sample->raw_volume_bytes);
+        } else {
+            capture.sample_result += "sample_raw_volume=write_failed\n";
+        }
+    } else if (sample) {
         SavePresentDiagnosticImage(capture.directory / sample->name, sample->image, sample->buffer,
                                    "scenediag");
+        if (const auto& guest = capture.sample_guest_texel; guest) {
+            const auto gpu_texel = sample->buffer.Mapped();
+            if (gpu_texel.size() >= guest->size()) {
+                fmt::format_to(std::back_inserter(capture.sample_result),
+                               "sample_guest_raw={:02x} {:02x} {:02x} {:02x} "
+                               "sample_gpu_raw={:02x} {:02x} {:02x} {:02x} raw_match={}\n",
+                               (*guest)[0], (*guest)[1], (*guest)[2], (*guest)[3],
+                               gpu_texel[0], gpu_texel[1], gpu_texel[2], gpu_texel[3],
+                               std::memcmp(guest->data(), gpu_texel.data(), guest->size()) == 0);
+            } else {
+                capture.sample_result += "sample_guest_compare=readback_unavailable\n";
+            }
+        }
         const auto producer = std::find_if(capture.readbacks.rbegin(), capture.readbacks.rend(),
                                            [&](const auto& entry) {
             return entry.pass < sample->pass && entry.address == sample->address &&
@@ -580,11 +895,17 @@ void RendererVulkan::FinishSceneDiagnostic(std::span<const PresentLayerSource> s
         "kind\tpass\tconfiguration\tpipeline\tfragment\tpath\tline\ttexture_descriptor\t"
         "element\ttexture_type\taddress\timage\tview\tsampler\tstorage_format\tview_format\t"
         "aspect\tbase_mip\tmip_count\tbase_layer\tlayer_count\n";
-    if (!(std::ofstream(manifest) << capture.manifest << binding_header << capture.binding_rows
-                                 << capture.sample_result << binding_summary << summary)) {
-        LOG_ERROR(Render_Vulkan, "scenediag: cannot write {}", filename);
+    std::ofstream output(manifest);
+    output << capture.manifest;
+    if (!capture.draw_mode) {
+        output << binding_header << capture.binding_rows << capture.sample_result << binding_summary;
+    }
+    output << summary;
+    output.close();
+    if (!output) {
+        LOG_ERROR(Render_Vulkan, "{}: cannot write {}", command, filename);
     } else {
-        LOG_INFO(Render_Vulkan, "scenediag: {}: {}", filename, summary);
+        LOG_INFO(Render_Vulkan, "{}: {}: {}", command, filename, summary);
     }
     scene_diagnostic.reset();
     scene_diagnostic_request.store(0, std::memory_order_release);

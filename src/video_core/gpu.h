@@ -176,6 +176,8 @@ public:
     void RequestDumpShaderInfo(std::string&& file_path);
     void RequestReplaceSourceShader(uint64_t hash, int stage, std::string&& code);
     void RequestReplaceSpirvShader(uint64_t hash, int stage, std::vector<uint32_t>&& code);
+    void RequestReplaceSpirvPipelineFragment(u64 pipeline_hash, u64 fragment_hash,
+                                             std::vector<u32>&& code);
     void RequestPipelineDebugArgs();
 
     /// Tick pending requests within the GPU.

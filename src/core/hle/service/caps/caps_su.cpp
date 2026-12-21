@@ -83,14 +83,14 @@ void IScreenShotApplicationService::CaptureAndSaveScreenshot(AlbumReportOption r
                                                    bytes_per_pixel);
     if (!renderer.RequestScreenshot(
             image->data(),
-            [attribute, report_option, image, manager = manager](bool invert_y) {
+            [attribute, report_option, image, album_manager = manager](bool invert_y) {
                 for (std::size_t i = 0; i < image->size(); i += bytes_per_pixel) {
                     std::swap((*image)[i], (*image)[i + 2]);
                 }
 
                 Capture::ApplicationAlbumEntry entry{};
-                manager->FlipVerticallyOnWrite(invert_y);
-                manager->SaveScreenShot(entry, attribute, report_option, *image, {});
+                album_manager->FlipVerticallyOnWrite(invert_y);
+                album_manager->SaveScreenShot(entry, attribute, report_option, *image, {});
             },
             layout)) {
         LOG_WARNING(Service_Capture, "A screenshot is already requested or in progress");

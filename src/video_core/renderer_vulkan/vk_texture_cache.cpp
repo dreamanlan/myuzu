@@ -7,10 +7,13 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 #include <vector>
 #include <boost/container/small_vector.hpp>
+#include <fmt/ranges.h>
 
 #include "common/bit_cast.h"
 #include "common/bit_util.h"
@@ -25,6 +28,7 @@
 #include "video_core/engines/fermi_2d.h"
 #include "video_core/renderer_vulkan/blit_image.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
+#include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -979,6 +983,10 @@ struct TextureCacheRuntime::PendingCopyBlit {
     ImageView src_view;
     ImageView dst_view;
     Framebuffer framebuffer;
+    vk::Buffer traced_src;
+    vk::Buffer traced_dst;
+    GPUVAddr traced_address{};
+    u32 traced_src_width{};
 };
 
 TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& scheduler_,
@@ -1246,7 +1254,8 @@ void TextureCacheRuntime::ReinterpretImage(Image& dst, Image& src,
 
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                0, READ_BARRIER, {}, middle_out_barrier);
-        cmdbuf.CopyBufferToImage(copy_buffer, dst_image, VK_IMAGE_LAYOUT_GENERAL, vk_out_copies);
+        cmdbuf.CopyBufferToImage(copy_buffer, dst_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 vk_out_copies);
         cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                0, {}, {}, post_barriers);
     });
@@ -1592,6 +1601,27 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
         if (skip) {
             return;
         }
+        const VkFormat src_vk_format = src.BackingImage().Format();
+        const VkFormat dst_vk_format = dst.BackingImage().Format();
+        const auto is_bgra_rgba_pair = [&](VkFormat bgra, VkFormat rgba) {
+            return (src_vk_format == bgra && dst_vk_format == rgba) ||
+                   (src_vk_format == rgba && dst_vk_format == bgra);
+        };
+        if (src.gpu_addr == dst.gpu_addr && src.info.type == ImageType::e2D &&
+            dst.info.type == ImageType::e2D && src_num_samples == 1 && dst_num_samples == 1 &&
+            BytesPerBlock(src_fmt) == 4 && BytesPerBlock(dst_fmt) == 4 &&
+            (is_bgra_rgba_pair(VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_A8B8G8R8_UNORM_PACK32) ||
+             is_bgra_rgba_pair(VK_FORMAT_B8G8R8A8_SRGB, VK_FORMAT_A8B8G8R8_SRGB_PACK32)) &&
+            std::ranges::all_of(copies, [](const VideoCommon::ImageCopy& copy) {
+                return copy.src_subresource.num_layers == 1 &&
+                       copy.dst_subresource.num_layers == 1;
+            })) {
+            // These aliases share guest bytes; the sampling view applies its own swizzle.
+            for (const auto& copy : copies) {
+                ReinterpretImage(dst, src, std::span{&copy, 1});
+            }
+            return;
+        }
         // Fallback to blit for incompatible formats instead of risking vkCmdCopyImage failure.
         const auto src_index = static_cast<u32>(src_fmt);
         const auto dst_index = static_cast<u32>(dst_fmt);
@@ -1631,9 +1661,52 @@ void TextureCacheRuntime::CopyImage(Image& dst, Image& src,
                         copy.dst_offset.y + static_cast<s32>(copy.extent.height)},
             };
 
+            const auto src_extent = src.BackingImage().Extent();
+            const auto src_level = copy.src_subresource.base_level;
+            const VideoCommon::Extent3D src_mip_size{
+                std::max(1u, src_extent.width >> src_level),
+                std::max(1u, src_extent.height >> src_level), 1};
             blit_image_helper.BlitColor(
                 &blit.framebuffer, blit.src_view.Handle(Shader::TextureType::Color2D), dst_region,
-                src_region, Fermi2D::Filter::Point, Fermi2D::Operation::SrcCopy);
+                src_region, Fermi2D::Filter::Point, Fermi2D::Operation::SrcCopy, src_mip_size);
+
+            if (VideoCommon::TextureTrace::Contains(dst.gpu_addr, 1) &&
+                src.gpu_addr == dst.gpu_addr && src_format == PixelFormat::B8G8R8A8_UNORM &&
+                dst_format == PixelFormat::A8B8G8R8_UNORM &&
+                src.BackingImage().Format() == VK_FORMAT_B8G8R8A8_UNORM &&
+                dst.BackingImage().Format() == VK_FORMAT_A8B8G8R8_UNORM_PACK32 &&
+                src.info.num_samples == 1 && dst.info.num_samples == 1 &&
+                src.BackingImage().Extent().width == 16 && src.BackingImage().Extent().height == 1 &&
+                dst.BackingImage().Extent().width == 1 && dst.BackingImage().Extent().height == 1 &&
+                (src.UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
+                (dst.UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0 &&
+                copy.src_subresource.base_level == 0 && copy.src_subresource.base_layer == 0 &&
+                copy.dst_subresource.base_level == 0 && copy.dst_subresource.base_layer == 0 &&
+                copy.src_offset == VideoCommon::Offset3D{} &&
+                copy.dst_offset == VideoCommon::Offset3D{} &&
+                copy.extent == VideoCommon::Extent3D{1, 1, 1}) {
+                try {
+                    blit.traced_src_width = src.BackingImage().Extent().width;
+                    blit.traced_src = CreateWrappedBuffer(memory_allocator, blit.traced_src_width * 4,
+                                                          MemoryUsage::Download);
+                    blit.traced_dst = CreateWrappedBuffer(memory_allocator, 4, MemoryUsage::Download);
+                } catch (const vk::Exception& error) {
+                    if (error.GetResult() == VK_ERROR_DEVICE_LOST) {
+                        throw;
+                    }
+                    LOG_WARNING(Render_Vulkan, "texturetrace blit readback allocation failed");
+                }
+                if (blit.traced_src && blit.traced_dst) {
+                    blit.traced_address = dst.gpu_addr;
+                    scheduler.RequestOutsideRenderPassOperationContext();
+                    scheduler.Record([src_image, dst_image, src_buffer = *blit.traced_src,
+                                      dst_buffer = *blit.traced_dst,
+                                      width = blit.traced_src_width](vk::CommandBuffer cmdbuf) {
+                        DownloadColorImage(cmdbuf, src_image, src_buffer, {width, 1, 1}, 0, 0);
+                        DownloadColorImage(cmdbuf, dst_image, dst_buffer, {1, 1, 1}, 0, 0);
+                    });
+                }
+            }
         }
         return;
     }
@@ -1754,6 +1827,16 @@ void TextureCacheRuntime::TickFrame() {
     }
     scheduler.GetMasterSemaphore().Refresh();
     while (!pending_copy_blits.empty() && scheduler.IsFree(pending_copy_blits.front().tick)) {
+        auto& blit = pending_copy_blits.front();
+        if (blit.traced_address) {
+            blit.traced_src.Invalidate();
+            blit.traced_dst.Invalidate();
+            const auto src = blit.traced_src.Mapped().first(blit.traced_src_width * 4);
+            const auto dst = blit.traced_dst.Mapped().first(4);
+            LOG_INFO(Render_Vulkan, "texturetrace blit addr={:#x} src_bgra_raw={} dst_rgba_raw={}",
+                     blit.traced_address, fmt::format("{:02x}", fmt::join(src, " ")),
+                     fmt::format("{:02x}", fmt::join(dst, " ")));
+        }
         pending_copy_blits.pop_front();
     }
 }
@@ -2153,6 +2236,7 @@ ImageView::ImageView(TextureCacheRuntime& runtime, const VideoCommon::ImageViewI
         },
         .subresourceRange = MakeSubresourceRange(aspect_mask, info.range),
     };
+    view_components = create_info.components;
     const auto create = [&](TextureType tex_type, std::optional<u32> num_layers) {
         VkImageViewCreateInfo ci{create_info};
         ci.viewType = ImageViewType(tex_type);
@@ -2232,6 +2316,7 @@ SceneSampledImage ImageView::DescribeSceneSample(Shader::TextureType texture_typ
         .image = image_handle,
         .view = view,
         .sampler = sampler,
+        .components = view_components,
         .descriptor = descriptor,
         .element = element,
         .texture_type = static_cast<u32>(texture_type),
@@ -2250,15 +2335,37 @@ SceneSampledImage ImageView::DescribeSceneSample(Shader::TextureType texture_typ
     if (const auto* image = GetBackingImage(); image && image->Handle() == image_handle) {
         const auto& backing = image->BackingImage();
         const auto extent = backing.Extent();
+        const bool is_2d = texture_type == Shader::TextureType::Color2D &&
+                           image->info.type == VideoCommon::ImageType::e2D;
+        const bool is_3d = texture_type == Shader::TextureType::Color3D &&
+                           image->info.type == VideoCommon::ImageType::e3D;
+        const u32 mip = sample.range.baseMipLevel;
         sample.storage_format = backing.Format();
-        sample.extent = {std::max(1U, extent.width >> sample.range.baseMipLevel),
-                         std::max(1U, extent.height >> sample.range.baseMipLevel)};
-        sample.can_download = texture_type == Shader::TextureType::Color2D &&
-                              image->info.type == VideoCommon::ImageType::e2D &&
+        sample.extent = {std::max(1U, extent.width >> mip), std::max(1U, extent.height >> mip),
+                         is_3d ? std::max(1U, extent.depth >> mip) : 1U};
+        sample.can_download = (is_2d || (is_3d && sample.range.baseArrayLayer == 0 &&
+                                         sample.range.layerCount == 1)) &&
                               Samples() == VK_SAMPLE_COUNT_1_BIT &&
                               sample.range.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
-                              sample.range.levelCount == 1 &&
                               (backing.UsageFlags() & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+        const auto& info = image->info;
+        sample.guest_format = static_cast<u32>(info.format);
+        using VideoCommon::ImageFlagBits;
+        if (sample.can_download && info.format == PixelFormat::A8B8G8R8_UNORM &&
+            sample.storage_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 &&
+            info.size.width == 1 && info.size.height == 1 && info.size.depth == 1 &&
+            sample.extent.width == 1 && sample.extent.height == 1 &&
+            sample.range.baseMipLevel == 0 && sample.range.baseArrayLayer == 0 &&
+            sample.address == image->gpu_addr && image->guest_size_bytes >= sizeof(u32) &&
+            False(image->flags & (ImageFlagBits::Converted | ImageFlagBits::Rescaled |
+                                  ImageFlagBits::Remapped))) {
+            sample.guest_texel_comparable = true;
+            sample.guest_backing = image->cpu_addr;
+            sample.cpu_modified = True(image->flags & ImageFlagBits::CpuModified);
+            sample.gpu_modified = True(image->flags & ImageFlagBits::GpuModified);
+            sample.alias_count = static_cast<u32>(image->aliased_images.size());
+            sample.modification_tick = image->modification_tick;
+        }
     }
     switch (texture_type) {
     case Shader::TextureType::Color1D:
@@ -2406,7 +2513,7 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
     const f32 max_anisotropy = std::clamp(tsc.MaxAnisotropy(), 1.0f, 16.0f);
 
     const auto create_sampler = [&](const f32 anisotropy) {
-        return device.GetLogical().CreateSampler(VkSamplerCreateInfo{
+        const VkSamplerCreateInfo create_info{
             .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
             .pNext = pnext,
             .flags = 0,
@@ -2426,7 +2533,29 @@ Sampler::Sampler(TextureCacheRuntime& runtime, const Tegra::Texture::TSCEntry& t
             .borderColor = should_use_custom_border ? VK_BORDER_COLOR_FLOAT_CUSTOM_EXT
                                                     : ConvertBorderColor(color),
             .unnormalizedCoordinates = VK_FALSE,
-        });
+        };
+        auto sampler_handle = device.GetLogical().CreateSampler(create_info);
+        static const bool trace_samplers = [] {
+            const char* enabled = std::getenv("YUZU_VK_TRACE_SAMPLERS");
+            return enabled && std::strcmp(enabled, "1") == 0;
+        }();
+        if (trace_samplers && device.IsMoltenVK()) {
+            LOG_INFO(Render_Vulkan,
+                     "samplerdiag: sampler={:#x} guest min={} mag={} mip={} vk min={} mag={} "
+                     "mip={} address=({},{},{}) lod=({},{},{}) anisotropy={} compare={} reduction={}",
+                     reinterpret_cast<std::uintptr_t>(*sampler_handle),
+                     static_cast<u32>(tsc.min_filter.Value()),
+                     static_cast<u32>(tsc.mag_filter.Value()),
+                     static_cast<u32>(tsc.mipmap_filter.Value()),
+                     static_cast<u32>(create_info.minFilter), static_cast<u32>(create_info.magFilter),
+                     static_cast<u32>(create_info.mipmapMode),
+                     static_cast<u32>(create_info.addressModeU),
+                     static_cast<u32>(create_info.addressModeV),
+                     static_cast<u32>(create_info.addressModeW), create_info.minLod,
+                     create_info.maxLod, create_info.mipLodBias, create_info.maxAnisotropy,
+                     create_info.compareEnable, static_cast<u32>(reduction_ci.reductionMode));
+        }
+        return sampler_handle;
     };
 
     sampler = create_sampler(max_anisotropy);

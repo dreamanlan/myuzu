@@ -46,7 +46,7 @@ public:
     void BlitColor(const Framebuffer* dst_framebuffer, VkImageView src_image_view,
                    const Region2D& dst_region, const Region2D& src_region,
                    Tegra::Engines::Fermi2D::Filter filter,
-                   Tegra::Engines::Fermi2D::Operation operation);
+                   Tegra::Engines::Fermi2D::Operation operation, Extent3D src_size = {1, 1, 1});
 
     void BlitColor(const Framebuffer* dst_framebuffer, VkImageView src_image_view,
                    VkImage src_image, VkSampler src_sampler, const Region2D& dst_region,

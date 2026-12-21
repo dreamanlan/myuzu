@@ -1842,6 +1842,21 @@ void EmitContext::DefineTexturesPooled(const Info& info, u32& binding, u32& scal
         ++binding;  // Increment for each sampler
     }
 
+    if (const auto descriptor = info.diagnostic_pooled_sampler) {
+        auto& mapping = pooled_texture_map.at(*descriptor);
+        auto sampler = pooled_samplers.at(mapping.sampler_index);
+        const Id ptr_type{TypePointer(spv::StorageClass::UniformConstant, TypeSampler())};
+        sampler.id = AddGlobalVariable(ptr_type, spv::StorageClass::UniformConstant);
+        Decorate(sampler.id, spv::Decoration::Binding, binding++);
+        Decorate(sampler.id, spv::Decoration::DescriptorSet, 0U);
+        Name(sampler.id, "diagnostic_pooled_sampler");
+        if (profile.supported_spirv >= 0x00010400) {
+            interfaces.push_back(sampler.id);
+        }
+        mapping.sampler_index = static_cast<u32>(pooled_samplers.size());
+        pooled_samplers.push_back(sampler);
+    }
+
     LOG_INFO(Render_Vulkan, "Texture pool mode: {} texture pools, {} samplers, {} total textures, {} bindings used",
              texture_pools.size(), pooled_samplers.size(), info.texture_descriptors.size(),
              texture_pools.size() + pooled_samplers.size());

@@ -19,6 +19,10 @@ namespace VideoCommon {
 
 using Tegra::Texture::TICEntry;
 
+namespace TextureTrace {
+[[nodiscard]] bool Contains(GPUVAddr base, size_t bytes);
+}
+
 using LevelArray = std::array<u32, MAX_MIP_LEVELS>;
 
 struct OverlapResult {

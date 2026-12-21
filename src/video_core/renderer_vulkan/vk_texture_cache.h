@@ -303,6 +303,7 @@ private:
     VkImage image_handle = VK_NULL_HANDLE;
     VkFormat view_format = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags view_aspect{};
+    VkComponentMapping view_components{};
     VkImageView render_target = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     u32 buffer_size = 0;

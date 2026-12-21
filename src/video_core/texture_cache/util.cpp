@@ -8,9 +8,12 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <cstdlib>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "common/alignment.h"
@@ -35,6 +38,37 @@
 #include "video_core/textures/decoders.h"
 
 namespace VideoCommon {
+
+bool TextureTrace::Contains(GPUVAddr base, size_t bytes) {
+    static const auto targets = [] {
+        std::array<GPUVAddr, 2> result{};
+        const char* value = std::getenv("YUZU_TEXTURE_TRACE");
+        if (!value) {
+            return result;
+        }
+        std::string_view remaining{value};
+        for (auto& address : result) {
+            const auto comma = remaining.find(',');
+            auto token = remaining.substr(0, comma);
+            if (token.starts_with("0x")) {
+                token.remove_prefix(2);
+            }
+            const auto end = token.data() + token.size();
+            if (const auto parsed = std::from_chars(token.data(), end, address, 16);
+                parsed.ec != std::errc{} || parsed.ptr != end) {
+                return std::array<GPUVAddr, 2>{};
+            }
+            if (comma == std::string_view::npos) {
+                return result;
+            }
+            remaining.remove_prefix(comma + 1);
+        }
+        return std::array<GPUVAddr, 2>{};
+    }();
+    return std::ranges::any_of(targets, [base, bytes](GPUVAddr addr) {
+        return addr != 0 && addr >= base && addr - base < bytes;
+    });
+}
 
 namespace {
 

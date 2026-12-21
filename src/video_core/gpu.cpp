@@ -539,6 +539,12 @@ void GPU::RequestReplaceSpirvShader(uint64_t hash, int stage, std::vector<uint32
         impl->rasterizer->ReplaceSpirvShader(hash, stage, code);
     });
 }
+void GPU::RequestReplaceSpirvPipelineFragment(u64 pipeline_hash, u64 fragment_hash,
+                                              std::vector<u32>&& code) {
+    impl->RequestAsyncOperation([this, pipeline_hash, fragment_hash, code = std::move(code)] {
+        impl->rasterizer->ReplaceSpirvPipelineFragment(pipeline_hash, fragment_hash, code);
+    });
+}
 void GPU::RequestPipelineDebugArgs() {
     impl->RequestAsyncOperation([]() {
         VideoCore::LogPipelineDebugArgs();

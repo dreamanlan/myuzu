@@ -49,6 +49,8 @@ public:
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
     bool RequestPresentDiagnostic() override;
     bool RequestSceneDiagnostic(u32 first_pass, u64 fragment_hash, u32 descriptor) override;
+    bool RequestDrawDiagnostic(u32 pass, u64 fragment_hash, u32 first_draw, u32 count, u32 slot,
+                               u32 texture_descriptor) override;
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 
@@ -73,6 +75,9 @@ private:
 
     struct SceneDiagnostic;
     void BeginSceneDiagnostic(u32 first_pass);
+    void BeginDrawDiagnostic(SceneDiagnostic& capture, u32 pass, u64 hash, u32 first, u32 count,
+                             u32 slot, u32 texture_descriptor);
+    void FinishDrawDiagnostic(SceneDiagnostic& capture, std::span<const PresentLayerSource> sources);
     void FinishSceneDiagnostic(std::span<const PresentLayerSource> sources);
 
     Tegra::MaxwellDeviceMemoryManager& device_memory;
@@ -102,6 +107,9 @@ private:
     std::atomic<u32> scene_diagnostic_request{0};
     u64 scene_diagnostic_fragment_hash{};
     u32 scene_diagnostic_descriptor{};
+    u32 scene_diagnostic_first_draw{};
+    u32 scene_diagnostic_draw_count{};
+    u32 scene_diagnostic_draw_texture{};
     std::unique_ptr<SceneDiagnostic> scene_diagnostic;
 };
 

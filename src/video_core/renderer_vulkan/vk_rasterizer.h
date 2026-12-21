@@ -86,6 +86,8 @@ public:
     void DumpShaderInfo(std::ostream& os)const override;
     void ReplaceSourceShader(uint64_t hash, int stage, const std::string& code) override;
     void ReplaceSpirvShader(uint64_t hash, int stage, const std::vector<uint32_t>& code) override;
+    void ReplaceSpirvPipelineFragment(u64 pipeline_hash, u64 fragment_hash,
+                                      const std::vector<u32>& code) override;
     void Draw(bool is_indexed, u32 instance_count) override;
     void DrawIndirect() override;
     void DrawTexture() override;

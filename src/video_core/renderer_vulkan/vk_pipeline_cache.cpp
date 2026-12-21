@@ -3,8 +3,11 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -598,8 +601,30 @@ void PipelineCache::DumpInfo(std::ostream& os) const {
 }
 
 PipelineCache::ShaderReplacementResult PipelineCache::ReplaceShader(
-    uint64_t hash, Shader::Stage stage, const std::vector<uint32_t>& code) {
+    uint64_t hash, Shader::Stage stage, const std::vector<uint32_t>& code, u64 pipeline_hash) {
     ShaderReplacementResult result;
+    if (pipeline_hash != 0) {
+        if (stage != Shader::Stage::Fragment || code.empty()) {
+            return result;
+        }
+        const size_t index = static_cast<size_t>(stage) + 1;
+        const auto matches = [=](const auto& entry) {
+            return entry.second && entry.first.unique_hashes[index] == hash &&
+                   entry.first.Hash() == pipeline_hash;
+        };
+        auto it = std::ranges::find_if(graphics_cache, matches);
+        if (it == graphics_cache.end()) {
+            return result;
+        }
+        if (std::find_if(std::next(it), graphics_cache.end(), matches) != graphics_cache.end()) {
+            ++result.rejected;
+        } else if (it->second->ReplaceShader(stage, code)) {
+            ++result.replaced;
+        } else {
+            ++result.rejected;
+        }
+        return result;
+    }
     if (stage == Shader::Stage::Compute) {
         for (auto&& [key, pipeline] : compute_cache) {
             if (key.unique_hash == hash) {
@@ -813,6 +838,18 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
 #endif
         }
 
+        static const bool isolate_pooled_sampler = [] {
+            const char* value = std::getenv("YUZU_VK_ISOLATE_POOLED_SAMPLER");
+            return value && std::string_view{value} == "1";
+        }();
+        constexpr u32 diagnostic_descriptor = 9;
+        if (isolate_pooled_sampler && profile.support_texture_pool &&
+            program.stage == Shader::Stage::Fragment &&
+            key.unique_hashes[index] == 0xa81167678d98cc24ULL &&
+            program.info.texture_descriptors.size() > diagnostic_descriptor &&
+            program.info.texture_descriptors[diagnostic_descriptor].count == 1) {
+            program.info.diagnostic_pooled_sampler = diagnostic_descriptor;
+        }
         const auto runtime_info{MakeRuntimeInfo(programs, key, program, previous_stage)};
         ConvertLegacyToGeneric(program, runtime_info);
         dbgscpHookEmitSpirv(hash, key.unique_hashes[index], Shader::StageFromIndex(stage_index));

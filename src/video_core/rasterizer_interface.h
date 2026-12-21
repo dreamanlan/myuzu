@@ -42,6 +42,7 @@ public:
     virtual void DumpShaderInfo(std::ostream& os)const = 0;
     virtual void ReplaceSourceShader(uint64_t hash, int stage, const std::string& code) = 0;
     virtual void ReplaceSpirvShader(uint64_t hash, int stage, const std::vector<uint32_t>& code) = 0;
+    virtual void ReplaceSpirvPipelineFragment(u64, u64, const std::vector<u32>&) {}
 
     /// Dispatches a draw invocation
     virtual void Draw(bool is_indexed, u32 instance_count) = 0;

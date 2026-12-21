@@ -41,6 +41,11 @@ public:
         return false;
     }
 
+    virtual bool RequestDrawDiagnostic(u32 pass, u64 fragment_hash, u32 first_draw, u32 count,
+                                       u32 slot, u32 texture_descriptor) {
+        return false;
+    }
+
     /// Get the tiled applet layer capture buffer
     virtual std::vector<u8> GetAppletCaptureBuffer() = 0;
 

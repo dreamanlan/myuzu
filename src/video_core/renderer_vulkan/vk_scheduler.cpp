@@ -11,6 +11,7 @@
 
 #include "common/microprofile.h"
 #include "common/thread.h"
+#include "video_core/renderer_vulkan/present/util.h"
 #include "video_core/renderer_vulkan/vk_command_pool.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -93,7 +94,8 @@ void Scheduler::DispatchWork() {
 }
 
 void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_hash,
-                                  std::span<const SceneSampledImage> samples) {
+                                  std::span<const SceneSampledImage> samples,
+                                  const Tegra::MemoryManager* scene_memory) {
     const VkRenderPass renderpass = framebuffer->RenderPass();
     const VkFramebuffer framebuffer_handle = framebuffer->Handle();
     const VkExtent2D render_area = framebuffer->RenderArea();
@@ -107,7 +109,7 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_h
     }
     EndRenderPass();
     if (on_scene_sample && !samples.empty()) {
-        on_scene_sample(fragment_hash, samples);
+        on_scene_sample(fragment_hash, samples, scene_memory);
     }
     state.renderpass = renderpass;
     state.framebuffer = framebuffer_handle;
@@ -116,7 +118,29 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_h
         fprintf(stderr, "[YUZU-DBG] RequestRenderpass: fb_handle=%p\n", (void*)framebuffer_handle);
     }
 
-    Record([renderpass, framebuffer_handle, render_area](vk::CommandBuffer cmdbuf) {
+    RecordRenderPassBegin();
+    num_renderpass_images = framebuffer->NumImages();
+    renderpass_images = framebuffer->Images();
+    renderpass_image_ranges = framebuffer->ImageRanges();
+    if (on_scene_pass_end) {
+        const auto attachments = framebuffer->ColorAttachments();
+        std::copy(attachments.begin(), attachments.end(), scene_attachments.begin());
+        num_scene_attachments = attachments.size();
+        scene_pass_samples = framebuffer->Samples();
+        scene_pass_has_depth = framebuffer->HasAspectDepthBit();
+    }
+    if (on_scene_draw) {
+        scene_draw_index = 0;
+        scene_draw_pending = false;
+    }
+    if (query_cache) {
+        query_cache->NotifySegment(true);
+    }
+}
+
+void Scheduler::RecordRenderPassBegin() {
+    Record([renderpass = state.renderpass, framebuffer_handle = state.framebuffer,
+            render_area = state.render_area](vk::CommandBuffer cmdbuf) {
         const VkRenderPassBeginInfo renderpass_bi{
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .pNext = nullptr,
@@ -132,16 +156,40 @@ void Scheduler::RequestRenderpass(const Framebuffer* framebuffer, u64 fragment_h
         };
         cmdbuf.BeginRenderPass(renderpass_bi, VK_SUBPASS_CONTENTS_INLINE);
     });
-    num_renderpass_images = framebuffer->NumImages();
-    renderpass_images = framebuffer->Images();
-    renderpass_image_ranges = framebuffer->ImageRanges();
-    if (on_scene_pass_end) {
-        const auto attachments = framebuffer->ColorAttachments();
-        std::copy(attachments.begin(), attachments.end(), scene_attachments.begin());
-        num_scene_attachments = attachments.size();
-        scene_pass_samples = framebuffer->Samples();
-        scene_pass_has_depth = framebuffer->HasAspectDepthBit();
+}
+
+void Scheduler::BeginSceneDraw(size_t pipeline_hash, u64 fragment_hash, bool vtg,
+                               std::span<const SceneSampledImage> bindings) {
+    scene_draw_pipeline = pipeline_hash;
+    scene_draw_fragment = fragment_hash;
+    scene_draw_vtg = vtg;
+    scene_draw_pending = true;
+    ++scene_draw_index;
+    on_scene_draw(scene_draw_index, pipeline_hash, fragment_hash, vtg, false, state.render_area,
+                  scene_pass_samples, {scene_attachments.data(), num_scene_attachments}, bindings);
+}
+
+void Scheduler::FinishSceneDraw() {
+    if (!state.renderpass || !std::exchange(scene_draw_pending, false)) {
+        return;
     }
+    on_scene_draw(scene_draw_index, scene_draw_pipeline, scene_draw_fragment, scene_draw_vtg, true,
+                  state.render_area, scene_pass_samples,
+                  {scene_attachments.data(), num_scene_attachments}, {});
+}
+
+void Scheduler::SnapshotSceneDraw(const PresentImageSource& image, VkBuffer buffer) {
+    if (query_cache) {
+        query_cache->NotifySegment(false);
+    }
+    const auto renderpass = state.renderpass;
+    EndRenderPass(false);
+    Record([image, buffer](vk::CommandBuffer cmdbuf) {
+        DownloadColorImage(cmdbuf, image.image, buffer, {image.extent.width, image.extent.height, 1},
+                           image.mip, image.layer);
+    });
+    state.renderpass = renderpass;
+    RecordRenderPassBegin();
     if (query_cache) {
         query_cache->NotifySegment(true);
     }
@@ -317,7 +365,7 @@ void Scheduler::EndPendingOperations() {
     EndRenderPass();
 }
 
-void Scheduler::EndRenderPass() {
+void Scheduler::EndRenderPass(bool notify_scene) {
     if (!state.renderpass) {
         return;
     }
@@ -351,10 +399,13 @@ void Scheduler::EndRenderPass() {
                                vk::Span(barriers.data(), num_images));
     });
     state.renderpass = nullptr;
-    num_renderpass_images = 0;
-    if (on_scene_pass_end) {
-        on_scene_pass_end(state.render_area, scene_pass_samples, scene_pass_has_depth,
-                          {scene_attachments.data(), num_scene_attachments});
+    if (notify_scene) {
+        num_renderpass_images = 0;
+        scene_draw_pending = false;
+        if (on_scene_pass_end) {
+            on_scene_pass_end(state.render_area, scene_pass_samples, scene_pass_has_depth,
+                              {scene_attachments.data(), num_scene_attachments});
+        }
     }
 }
 

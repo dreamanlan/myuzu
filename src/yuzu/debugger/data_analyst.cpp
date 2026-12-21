@@ -637,6 +637,79 @@ public:
             }
             return true;
         }
+        else if (cmd == "draw_diag") {
+            std::istringstream args{arg};
+            std::string target, first_arg, count_arg, slot_arg, descriptor_arg, extra;
+            args >> target >> first_arg >> count_arg >> slot_arg >> descriptor_arg;
+            const auto parse = [](std::string_view text, auto& value, int base) {
+                const auto end = text.data() + text.size();
+                const auto [ptr, ec] = std::from_chars(text.data(), end, value, base);
+                return ec == std::errc{} && ptr == end;
+            };
+            u32 pass = 0, first = 1, count = 4, slot = 0, descriptor = ~u32{0};
+            u64 hash = 0;
+            const bool by_hash = target.starts_with("0x") || target.starts_with("0X");
+            if (target.empty() ||
+                (by_hash ? (!parse(std::string_view{target}.substr(2), hash, 16) || !hash)
+                         : (!parse(target, pass, 10) || !pass || pass > 2048)) ||
+                (!first_arg.empty() && (!parse(first_arg, first, 10) || !first)) ||
+                (!count_arg.empty() && (!parse(count_arg, count, 10) || count > 8)) ||
+                (!slot_arg.empty() && (!parse(slot_arg, slot, 10) || slot >= 8)) ||
+                (!descriptor_arg.empty() &&
+                 (!parse(descriptor_arg, descriptor, 10) || descriptor == ~u32{0})) ||
+                (args >> extra)) {
+                LogToView("draw_diag <pass|0xfragment> [first_draw [count (0-8) [slot (0-7) [texture_descriptor]]]]");
+            } else if (!m_Widget.GetSystem().IsPoweredOn()) {
+                LogToView("draw_diag requires a running Vulkan game");
+            } else if (!m_Widget.GetSystem().Renderer().RequestDrawDiagnostic(
+                           pass, hash, first, count, slot, descriptor)) {
+                LogToView("draw_diag is already pending or unsupported by this renderer");
+            } else {
+                LogToView("draw_diag armed for the next complete frame interval; see screenshots");
+            }
+            return true;
+        }
+        else if (cmd == "replace_pipeline_fragment") {
+            std::istringstream args{arg};
+            std::string pipeline_arg, fragment_arg, path, extra;
+            u64 pipeline = 0, fragment = 0;
+            const auto parse = [](std::string_view text, u64& value) {
+                if (text.starts_with("0x") || text.starts_with("0X")) {
+                    text.remove_prefix(2);
+                }
+                const auto end = text.data() + text.size();
+                const auto [ptr, ec] = std::from_chars(text.data(), end, value, 16);
+                return ec == std::errc{} && ptr == end && value != 0;
+            };
+            if (!(args >> pipeline_arg >> fragment_arg >> std::quoted(path)) || path.empty() ||
+                !parse(pipeline_arg, pipeline) || !parse(fragment_arg, fragment) || (args >> extra)) {
+                LogToView("replace_pipeline_fragment <pipeline hex> <fragment hex> <SPIR-V path>");
+                return true;
+            }
+            auto& system = m_Widget.GetSystem();
+            if (!system.IsPoweredOn() || !system.ApplicationProcess() ||
+                Settings::values.renderer_backend.GetValue() != Settings::RendererBackend::Vulkan) {
+                LogToView("replace_pipeline_fragment requires a running Vulkan game");
+                return true;
+            }
+            constexpr std::streamoff word_bytes = sizeof(u32);
+            constexpr std::streamoff max_shader_bytes = 16 * 1024 * 1024;
+            const std::u8string utf8_path{path.begin(), path.end()};
+            std::ifstream input{std::filesystem::path{utf8_path}, std::ios::binary | std::ios::ate};
+            const auto size = static_cast<std::streamoff>(input.tellg());
+            if (size < 5 * word_bytes || size > max_shader_bytes || size % word_bytes != 0) {
+                LogToView("replace_pipeline_fragment could not read a valid SPIR-V file");
+                return true;
+            }
+            std::vector<u32> code(static_cast<size_t>(size) / sizeof(u32));
+            if (!input.seekg(0) || !input.read(reinterpret_cast<char*>(code.data()), size) ||
+                code.front() != 0x07230203) {
+                LogToView("replace_pipeline_fragment could not read a valid SPIR-V file");
+                return true;
+            }
+            system.GPU().RequestReplaceSpirvPipelineFragment(pipeline, fragment, std::move(code));
+            return true;
+        }
         else if (cmd == "start") {
             const auto error = m_Widget.StartGame(arg);
             if (!error.empty()) {
@@ -1060,6 +1133,8 @@ void DataAnalystWidget::InitCmdDocs() {
     cmdDocs.emplace("capture_region", "capture_region frame_id x y width height, save a PNG crop of the latest captured frame (local DSL)");
     cmdDocs.emplace("present_diag", "present_diag, capture same-frame Vulkan display sources, composition, and two diagnostic probes");
     cmdDocs.emplace("scene_diag", "scene_diag [first_pass [fragment_hash descriptor]], capture Vulkan color attachments and trace bindings; optionally read texture element 0 before a matching pass");
+    cmdDocs.emplace("draw_diag", "draw_diag <pass|0xfragment> [first_draw [count [slot [texture_descriptor]]]], read selected colors and optionally dump a 2D texture's base mip from each selected draw; count 0 skips colors");
+    cmdDocs.emplace("replace_pipeline_fragment", "replace_pipeline_fragment <pipeline hex> <fragment hex> <SPIR-V path>, replace the fragment module of one live Vulkan graphics pipeline");
     cmdDocs.emplace("start", "start \"path, game name, file name, or Program ID\", load a game when emulation is stopped");
     cmdDocs.emplace("resume", "resume, continue the current paused game");
     cmdDocs.emplace("pause", "pause, pause game, same as menu");

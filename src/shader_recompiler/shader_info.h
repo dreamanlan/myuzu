@@ -401,6 +401,7 @@ struct Info {
     TextureDescriptors texture_descriptors;
     ImageDescriptors image_descriptors;
     std::vector<std::optional<TextureSamplerInfo>> sampler_descriptors; // Array of actual sampler configuration data
+    std::optional<u32> diagnostic_pooled_sampler;
 };
 
 template <typename Descriptors>

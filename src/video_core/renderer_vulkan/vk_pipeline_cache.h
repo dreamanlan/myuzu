@@ -132,7 +132,8 @@ public:
     };
 
     ShaderReplacementResult ReplaceShader(uint64_t hash, Shader::Stage stage,
-                                          const std::vector<uint32_t>& code);
+                                          const std::vector<uint32_t>& code,
+                                          u64 pipeline_hash = 0);
 
 private:
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
