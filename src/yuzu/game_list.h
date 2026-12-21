@@ -90,6 +90,7 @@ public:
     ~GameList() override;
 
     QString GetLastFilterResultItem() const;
+    QString StartGameByQuery(const QString& query);
     void ClearList();
     void ClearFilter();
     void SetFilterFocus();

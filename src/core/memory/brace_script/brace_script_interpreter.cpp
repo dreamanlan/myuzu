@@ -12224,6 +12224,15 @@ bool Send(std::string&& msgId, MessageArgs&& args) {
     return BraceScriptManager::SendMessage(std::move(msgId), std::move(args));
 }
 bool Exec(std::string&& cmdStr) {
+    if (tls_pApiProvider != nullptr) {
+        const auto command = trim_string(cmdStr);
+        if (command == "start" || command.starts_with("start ") || command.starts_with("start\t")) {
+            // Pass the file path verbatim instead of applying DSL escaping.
+            if (tls_pApiProvider->ExecCommand("start", trim_string(command.substr(5)))) {
+                return false;
+            }
+        }
+    }
     std::string cmd, arg;
     SplitCmd(cmdStr, cmd, arg);
     if (cmd == "import") {
@@ -12234,7 +12243,7 @@ bool Exec(std::string&& cmdStr) {
             BraceScriptManager::PushScript(std::move(arg));
         }
         return true;
-    } else if (cmd == "clrimports") {
+    } else if (cmd == "clear_imports") {
         Prepare();
         BraceScriptManager::ClearImportScripts();
         return true;
@@ -12250,7 +12259,7 @@ bool Exec(std::string&& cmdStr) {
             BraceScriptManager::SetScript(std::move(txt));
         }
         return true;
-    } else if (cmd == "qload") {
+    } else if (cmd == "queue_load") {
         std::string txt = read_file(arg);
         if (!txt.empty()) {
             Prepare();
@@ -12262,7 +12271,7 @@ bool Exec(std::string&& cmdStr) {
         BraceScriptManager::ResetScript();
         BraceScriptManager::SetScript(std::move(arg));
         return true;
-    } else if (cmd == "qrun") {
+    } else if (cmd == "queue_run") {
         Prepare();
         BraceScriptManager::PushScript(std::move(arg));
         return true;
@@ -12270,11 +12279,11 @@ bool Exec(std::string&& cmdStr) {
         Prepare();
         BraceScriptManager::SendMessage(std::move(arg));
         return true;
-    } else if (cmd == "resetcallback") {
+    } else if (cmd == "reset_callback") {
         Prepare();
         BraceScriptManager::ResetCallback();
         return true;
-    } else if (cmd == "loadcallback") {
+    } else if (cmd == "load_callback") {
         std::string txt = read_file(arg);
         if (!txt.empty()) {
             Prepare();

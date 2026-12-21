@@ -140,7 +140,8 @@ private:
     void ShowInputState();
     void SaveResultList(const std::string& file_path) const;
     void SaveScreenshot();
-    void StartGame();
+    std::string StartGame(const std::string& target);
+    std::string ResumeGame();
     void PauseGame();
     void StopGame();
     void RestartGame();
@@ -152,6 +153,7 @@ private:
     std::unique_ptr<LocalDslServer> localDslServer;
     GMainWindow* mainWindow;
     GRenderWindow* renderWindow;
+    bool startingGame = false;
     QImage screenImage;
     uint64_t lastTime;
     uint64_t screenCaptureInterval;

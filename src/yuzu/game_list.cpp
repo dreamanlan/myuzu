@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QMenu>
+#include <QSet>
 #include <QThreadPool>
 #include <QToolButton>
 #include <fmt/format.h>
@@ -426,6 +427,92 @@ void GameList::AddEntry(const QList<QStandardItem*>& entry_items, GameListDir* p
 
 void GameList::AddRootEntry(const QList<QStandardItem*>& entry_items) {
     item_model->invisibleRootItem()->appendRow(entry_items);
+}
+
+QString GameList::StartGameByQuery(const QString& query) {
+    if (!tree_view->isEnabled()) {
+        return QStringLiteral("start: game list is still loading; try again when it is ready");
+    }
+
+    const auto search = query.simplified().toLower();
+    if (search.isEmpty()) {
+        return QStringLiteral("start: enter a game name, file name, or Program ID");
+    }
+
+    QList<const QStandardItem*> matches;
+    QSet<QPair<QString, u64>> seen;
+    int best_rank = 0;
+    const auto match_game = [&](const QStandardItem* item) {
+        const auto path = item->data(GameListItemPath::FullPathRole).toString();
+        if (path.isEmpty()) {
+            return;
+        }
+        const auto title = item->data(GameListItemPath::TitleRole).toString().simplified().toLower();
+        const QFileInfo file(path);
+        const auto name = file.fileName().toLower();
+        const auto base_name = file.completeBaseName().toLower();
+        const auto id = item->data(GameListItemPath::ProgramIdRole).toULongLong();
+        const auto id_text = QStringLiteral("%1").arg(id, 16, 16, QLatin1Char{'0'});
+
+        int rank = 0;
+        if (id != 0 && (search == id_text || search == QStringLiteral("0x") + id_text)) {
+            rank = 3;
+        } else if (search == title || search == name || search == base_name) {
+            rank = 2;
+        } else if (ContainsAllWords(name + QLatin1Char{' '} + title, search)) {
+            rank = 1;
+        }
+        if (rank == 0 || rank < best_rank) {
+            return;
+        }
+        if (rank > best_rank) {
+            matches.clear();
+            seen.clear();
+            best_rank = rank;
+        }
+        const auto key = qMakePair(QDir::cleanPath(path), id);
+        if (!seen.contains(key)) {
+            seen.insert(key);
+            matches.append(item);
+        }
+    };
+
+    for (int i = 0; i < item_model->rowCount(); ++i) {
+        const auto* item = item_model->item(i, 0);
+        const auto type = item->data(GameListItem::TypeRole).value<GameListItemType>();
+        if (type == GameListItemType::Game) {
+            match_game(item);
+        } else if (type != GameListItemType::Favorites) {
+            for (int j = 0; j < item->rowCount(); ++j) {
+                match_game(item->child(j, 0));
+            }
+        }
+    }
+
+    if (matches.isEmpty()) {
+        return QStringLiteral("start: no game in the list matches \"%1\"").arg(query);
+    }
+    if (matches.size() != 1) {
+        auto message = QStringLiteral("start: %1 matches; specify a Program ID or full path:")
+                           .arg(matches.size());
+        for (int i = 0; i < matches.size() && i < 8; ++i) {
+            const auto* item = matches[i];
+            const auto title = item->data(GameListItemPath::TitleRole).toString().simplified();
+            const auto path = item->data(GameListItemPath::FullPathRole).toString();
+            const auto id = item->data(GameListItemPath::ProgramIdRole).toULongLong();
+            message += QStringLiteral("\n%1 [0x%2] - %3")
+                           .arg(title.isEmpty() ? QFileInfo(path).fileName() : title)
+                           .arg(id, 16, 16, QLatin1Char{'0'})
+                           .arg(path);
+        }
+        if (matches.size() > 8) {
+            message += QStringLiteral("\n...");
+        }
+        return message;
+    }
+
+    ValidateEntry(matches.front()->index());
+    return {};
 }
 
 void GameList::ValidateEntry(const QModelIndex& item) {

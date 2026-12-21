@@ -18,6 +18,7 @@
 #include "yuzu/debugger/data_analyst.h"
 #include "yuzu/uisettings.h"
 #include "yuzu/bootmanager.h"
+#include "yuzu/game_list.h"
 
 #include "core/arm/arm_interface.h"
 #include "core/core.h"
@@ -30,6 +31,7 @@
 #include "core/memory/memory_sniffer.h"
 #include "core/memory/brace_script/brace_script_interpreter.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "core/hle/service/am/applet_manager.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/file_sys/savedata_factory.h"
 #include "video_core/gpu.h"
@@ -47,6 +49,7 @@
 
 #include <QDir>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QHostAddress>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -473,19 +476,19 @@ public:
             m_Widget.SaveScreenshot();
             return true;
         }
-        else if (cmd == "presentdiag") {
+        else if (cmd == "present_diag") {
             if (!arg.empty()) {
-                LogToView("presentdiag takes no arguments");
+                LogToView("present_diag takes no arguments");
             } else if (!m_Widget.GetSystem().IsPoweredOn()) {
-                LogToView("presentdiag requires a running Vulkan game");
+                LogToView("present_diag requires a running Vulkan game");
             } else if (!m_Widget.GetSystem().Renderer().RequestPresentDiagnostic()) {
-                LogToView("presentdiag is already pending or unsupported by this renderer");
+                LogToView("present_diag is already pending or unsupported by this renderer");
             } else {
-                LogToView("presentdiag armed for the next displayed frame; see yuzu log for results");
+                LogToView("present_diag armed for the next displayed frame; see yuzu log for results");
             }
             return true;
         }
-        else if (cmd == "scenediag") {
+        else if (cmd == "scene_diag") {
             u32 first_pass = 1;
             u64 fragment_hash = 0;
             u32 descriptor = 0;
@@ -505,21 +508,32 @@ public:
                   (!parse(hash_arg, fragment_hash, 16) || fragment_hash == 0 ||
                    !(args >> descriptor_arg) || !parse(descriptor_arg, descriptor, 10) ||
                    (args >> extra))))) {
-                LogToView("scenediag [first_pass (1-2048) [fragment_hash (hex) descriptor]]");
+                LogToView("scene_diag [first_pass (1-2048) [fragment_hash (hex) descriptor]]");
                 return true;
             }
             if (!m_Widget.GetSystem().IsPoweredOn()) {
-                LogToView("scenediag requires a running Vulkan game");
+                LogToView("scene_diag requires a running Vulkan game");
             } else if (!m_Widget.GetSystem().Renderer().RequestSceneDiagnostic(
                            first_pass, fragment_hash, descriptor)) {
-                LogToView("scenediag is already pending or unsupported by this renderer");
+                LogToView("scene_diag is already pending or unsupported by this renderer");
             } else {
-                LogToView("scenediag armed for the next complete frame interval; see screenshots and yuzu log");
+                LogToView("scene_diag armed for the next complete frame interval; see screenshots and yuzu log");
             }
             return true;
         }
         else if (cmd == "start") {
-            m_Widget.StartGame();
+            const auto error = m_Widget.StartGame(arg);
+            if (!error.empty()) {
+                LogToView(error);
+            }
+            return true;
+        }
+        else if (cmd == "resume") {
+            if (!arg.empty()) {
+                LogToView("resume takes no arguments");
+            } else if (const auto error = m_Widget.ResumeGame(); !error.empty()) {
+                LogToView(error);
+            }
             return true;
         }
         else if (cmd == "pause") {
@@ -534,11 +548,11 @@ public:
             m_Widget.RestartGame();
             return true;
         }
-        else if (cmd == "enablesniffer") {
+        else if (cmd == "enable_sniffer") {
             m_Widget.EnableSniffer();
             return true;
         }
-        else if (cmd == "disablesniffer") {
+        else if (cmd == "disable_sniffer") {
             m_Widget.DisableSniffer();
             return true;
         }
@@ -546,82 +560,82 @@ public:
             m_Widget.RefreshResultList(arg.c_str());
             return true;
         }
-        else if (cmd == "showall") {
+        else if (cmd == "show_all") {
             m_Widget.RefreshResultList(arg.c_str(), true);
             return true;
         }
-        else if (cmd == "clearall") {
+        else if (cmd == "clear_all") {
             auto&& system = m_Widget.GetSystem();
             auto&& sniffer = system.MemorySniffer();
             sniffer.ClearAll();
             m_Widget.ClearResultList();
             return true;
         }
-        else if (cmd == "setsniffingscope") {
+        else if (cmd == "set_sniffing_scope") {
             m_Widget.SetSniffingScope(arg);
             return true;
         }
-        else if (cmd == "clearlist") {
+        else if (cmd == "clear_list") {
             m_Widget.ClearResultList();
             return true;
         }
-        else if (cmd == "savelist") {
+        else if (cmd == "save_list") {
             m_Widget.SaveResultList(arg);
             return true;
         }
-        else if (cmd == "setmaxlist") {
+        else if (cmd == "set_max_list") {
             m_Widget.maxResultList = std::stoi(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "setmaxrecords") {
+        else if (cmd == "set_max_records") {
             m_Widget.maxRecords = std::stoi(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "setmaxhistories") {
+        else if (cmd == "set_max_histories") {
             m_Widget.maxHistories = std::stoi(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "setmaxrollbacks") {
+        else if (cmd == "set_max_rollbacks") {
             m_Widget.maxRollbacks = std::stoi(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "enablecapture") {
+        else if (cmd == "enable_capture") {
             m_Widget.captureEnabled = true;
             return true;
         }
-        else if (cmd == "disablecapture") {
+        else if (cmd == "disable_capture") {
             m_Widget.captureEnabled = false;
             return true;
         }
-        else if (cmd == "captureinterval") {
+        else if (cmd == "capture_interval") {
             m_Widget.screenCaptureInterval = std::stoi(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "logcapturetime") {
+        else if (cmd == "log_capture_time") {
             m_Widget.logCaptureTimeConsuming = true;
             return true;
         }
-        else if (cmd == "dontlogcapturetime") {
+        else if (cmd == "dont_log_capture_time") {
             m_Widget.logCaptureTimeConsuming = false;
             return true;
         }
-        else if (cmd == "showbutton") {
+        else if (cmd == "show_button") {
             m_Widget.ShowButtonParam(std::stoi(arg, nullptr, 0));
             return true;
         }
-        else if (cmd == "showstick") {
+        else if (cmd == "show_stick") {
             m_Widget.ShowStickParam(std::stoi(arg, nullptr, 0));
             return true;
         }
-        else if (cmd == "showmotion") {
+        else if (cmd == "show_motion") {
             m_Widget.ShowMotionParam(std::stoi(arg, nullptr, 0));
             return true;
         }
-        else if (cmd == "showinput") {
+        else if (cmd == "show_input") {
             m_Widget.ShowInputState();
             return true;
         }
-        else if (cmd == "dumpshaderinfo") {
+        else if (cmd == "dump_shader_info") {
             auto&& system = m_Widget.GetSystem();
             if (system.ApplicationProcess() == nullptr) {
                 m_Widget.AddLog("game isn't running.");
@@ -631,27 +645,27 @@ public:
             gpu.RequestDumpShaderInfo(std::move(arg));
             return true;
         }
-        else if (cmd == "setpolygonmodeline") {
+        else if (cmd == "set_polygon_mode_line") {
             VideoCore::g_IsPolygonModeLine = arg == "true" || (std::isdigit(arg[0]) && std::stoi(arg, nullptr, 0) != 0);
             return true;
         }
-        else if (cmd == "setminvertexnum") {
+        else if (cmd == "set_min_vertex_num") {
             VideoCore::g_LineModeMinVertexNum = std::stoul(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "setmaxvertexnum") {
+        else if (cmd == "set_max_vertex_num") {
             VideoCore::g_LineModeMaxVertexNum = std::stoul(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "setmindrawcount") {
+        else if (cmd == "set_min_draw_count") {
             VideoCore::g_LineModeMinDrawCount = std::stoul(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "setmaxdrawcount") {
+        else if (cmd == "set_max_draw_count") {
             VideoCore::g_LineModeMaxDrawCount = std::stoul(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "addvshash") {
+        else if (cmd == "add_vs_hash") {
             uint64_t hash = std::stoull(arg, nullptr, 0);
 
             auto&& system = m_Widget.GetSystem();
@@ -663,7 +677,7 @@ public:
             gpu.RequestAddVsHash(hash);
             return true;
         }
-        else if (cmd == "removevshash") {
+        else if (cmd == "remove_vs_hash") {
             uint64_t hash = std::stoull(arg, nullptr, 0);
 
             auto&& system = m_Widget.GetSystem();
@@ -675,7 +689,7 @@ public:
             gpu.RequestRemoveVsHash(hash);
             return true;
         }
-        else if (cmd == "clearvshashes") {
+        else if (cmd == "clear_vs_hashes") {
             auto&& system = m_Widget.GetSystem();
             if (system.ApplicationProcess() == nullptr) {
                 m_Widget.AddLog("game isn't running.");
@@ -685,7 +699,7 @@ public:
             gpu.RequestClearVsHashes();
             return true;
         }
-        else if (cmd == "addpshash") {
+        else if (cmd == "add_ps_hash") {
             uint64_t hash = std::stoull(arg, nullptr, 0);
 
             auto&& system = m_Widget.GetSystem();
@@ -697,7 +711,7 @@ public:
             gpu.RequestAddPsHash(hash);
             return true;
         }
-        else if (cmd == "removepshash") {
+        else if (cmd == "remove_ps_hash") {
             uint64_t hash = std::stoull(arg, nullptr, 0);
 
             auto&& system = m_Widget.GetSystem();
@@ -709,7 +723,7 @@ public:
             gpu.RequestRemovePsHash(hash);
             return true;
         }
-        else if (cmd == "clearpshashes") {
+        else if (cmd == "clear_ps_hashes") {
             auto&& system = m_Widget.GetSystem();
             if (system.ApplicationProcess() == nullptr) {
                 m_Widget.AddLog("game isn't running.");
@@ -719,15 +733,15 @@ public:
             gpu.RequestClearPsHashes();
             return true;
         }
-        else if (cmd == "setlinemodelogframecount") {
+        else if (cmd == "set_line_mode_log_frame_count") {
             VideoCore::g_LineModeLogFrameCount = std::stoi(arg, nullptr, 0);
             return true;
         }
-        else if (cmd == "requestlinemodelog") {
+        else if (cmd == "request_line_mode_log") {
             VideoCore::g_LineModeLogRequest = true;
             return true;
         }
-        else if (cmd == "requestpipelinedebugargs") {
+        else if (cmd == "request_pipeline_debug_args") {
             auto&& system = m_Widget.GetSystem();
             if (system.ApplicationProcess() == nullptr) {
                 m_Widget.AddLog("game isn't running.");
@@ -906,118 +920,133 @@ private:
 };
 
 void DataAnalystWidget::InitCmdDocs() {
+    //in BraceScriptInterpreter
+    cmdDocs.emplace("import", "import file, register and queue an import script");
+    cmdDocs.emplace("clear_imports", "clear_imports, clear registered import scripts");
+    cmdDocs.emplace("reset", "reset, reset the current script");
+    cmdDocs.emplace("load", "load file, replace the current script with a file");
+    cmdDocs.emplace("queue_load", "queue_load file, queue a script file");
+    cmdDocs.emplace("run", "run script, replace the current script with inline code");
+    cmdDocs.emplace("queue_run", "queue_run script, queue inline code");
+    cmdDocs.emplace("send", "send message, send a script message");
+    cmdDocs.emplace("reset_callback", "reset_callback, reset callbacks");
+    cmdDocs.emplace("load_callback", "load_callback file, replace callbacks from a script file");
+    cmdDocs.emplace("callback", "callback message, invoke a script callback");
+
     //in DataAnalyst
     cmdDocs.emplace("help", "help filter, show commands and apis");
     cmdDocs.emplace("screenshot", "screenshot, save a built-in screenshot without a dialog");
-    cmdDocs.emplace("presentdiag", "presentdiag, capture same-frame Vulkan display sources, composition, and two diagnostic probes");
-    cmdDocs.emplace("scenediag", "scenediag [first_pass [fragment_hash descriptor]], capture Vulkan color attachments and trace bindings; optionally read texture element 0 before a matching pass");
-    cmdDocs.emplace("start", "start, start or continue game, same as menu");
+    cmdDocs.emplace("present_diag", "present_diag, capture same-frame Vulkan display sources, composition, and two diagnostic probes");
+    cmdDocs.emplace("scene_diag", "scene_diag [first_pass [fragment_hash descriptor]], capture Vulkan color attachments and trace bindings; optionally read texture element 0 before a matching pass");
+    cmdDocs.emplace("start", "start \"path, game name, file name, or Program ID\", load a game when emulation is stopped");
+    cmdDocs.emplace("resume", "resume, continue the current paused game");
     cmdDocs.emplace("pause", "pause, pause game, same as menu");
     cmdDocs.emplace("stop", "stop, stop game, same as menu but no confirm");
     cmdDocs.emplace("restart", "restart, restart game, same as menu but no confirm");
-    cmdDocs.emplace("enablesniffer", "enablesniffer");
-    cmdDocs.emplace("disablesniffer", "disablesniffer");
+    cmdDocs.emplace("enable_sniffer", "enable_sniffer");
+    cmdDocs.emplace("disable_sniffer", "disable_sniffer");
     cmdDocs.emplace("refresh", "refresh tag, refresh output list");
-    cmdDocs.emplace("showall", "showall tag, show all output list");
-    cmdDocs.emplace("clearall", "clearall, clear all sniffer data and output list");
-    cmdDocs.emplace("setsniffingscope", "setsniffingscope section_key, set sniffing scope with memory section key (id or name)");
-    cmdDocs.emplace("clearlist", "clearlist, clear output list");
-    cmdDocs.emplace("savelist", "savelist file, save output list");
-    cmdDocs.emplace("setmaxlist", "setmaxlist ct, set max output list count");
-    cmdDocs.emplace("setmaxrecords", "setmaxrecords ct, set sniffer records showed in output list, def 10");
-    cmdDocs.emplace("setmaxhistories", "setmaxhistories ct, set sniffer history count showed in output list, def 10");
-    cmdDocs.emplace("setmaxrollbacks", "setmaxrollbacks ct, set sniffer rollback count showed in output list, def 10");
-    cmdDocs.emplace("enablecapture", "enablecapture, enable capture screen, capture current screen image to analysis");
-    cmdDocs.emplace("disablecapture", "disablecapture, disable capture screen");
-    cmdDocs.emplace("captureinterval", "captureinterval ms, capture screen interval time");
-    cmdDocs.emplace("logcapturetime", "logcapturetime, log capture screen cost for profiling");
-    cmdDocs.emplace("dontlogcapturetime", "dontlogcapturetime, close capture screen cost log");
-    cmdDocs.emplace("showbutton", "showbutton index, show button param package");
-    cmdDocs.emplace("showstick", "showstick index, show stick param package");
-    cmdDocs.emplace("showmotion", "showmotion index, show motion param package");
-    cmdDocs.emplace("showinput", "showinput, show gamepad input state");
-    cmdDocs.emplace("dumpshaderinfo", "dumpshaderinfo file, request dump shader hash info");
-    cmdDocs.emplace("setpolygonmodeline", "setpolygonmodeline 0_or_1, set line render mode");
-    cmdDocs.emplace("setminvertexnum", "setminvertexnum num, set min vertex num for line render mode, open interval, def 6");
-    cmdDocs.emplace("setmaxvertexnum", "setmaxvertexnum num, set max vertex num for line render mode, open interval, def 64");
-    cmdDocs.emplace("setmindrawcount", "setmindrawcount num, set min drawcount for line render mode, for indirect draw, open interval, def 2");
-    cmdDocs.emplace("setmaxdrawcount", "setmaxdrawcount num, set max drawcount for line render mode, for indirect draw, open interval, def 12");
-    cmdDocs.emplace("addvshash", "addvshash hash, set vs hash for line render mode");
-    cmdDocs.emplace("removevshash", "removevshash hash, remove vs hash for line render mode");
-    cmdDocs.emplace("clearvshashes", "clearvshashes, clear all vs hashes for line render mode");
-    cmdDocs.emplace("addpshash", "addpshash hash, set ps hash for line render mode");
-    cmdDocs.emplace("removepshash", "removepshash hash, remove ps hash for line render mode");
-    cmdDocs.emplace("clearpshashes", "clearpshashes, clear all ps hashes for line render mode");
-    cmdDocs.emplace("setlinemodelogframecount", "setlinemodelogframecount num, def 2");
-    cmdDocs.emplace("requestlinemodelog", "requestlinemodelog, log shader info in line render mode");
-    cmdDocs.emplace("requestpipelinedebugargs", "requestpipelinedebugargs, log  pipeline debug command args");
+    cmdDocs.emplace("show_all", "show_all tag, show all output list");
+    cmdDocs.emplace("clear_all", "clear_all, clear all sniffer data and output list");
+    cmdDocs.emplace("set_sniffing_scope", "set_sniffing_scope section_key, set sniffing scope with memory section key (id or name)");
+    cmdDocs.emplace("clear_list", "clear_list, clear output list");
+    cmdDocs.emplace("save_list", "save_list file, save output list");
+    cmdDocs.emplace("set_max_list", "set_max_list ct, set max output list count");
+    cmdDocs.emplace("set_max_records", "set_max_records ct, set sniffer records showed in output list, def 10");
+    cmdDocs.emplace("set_max_histories", "set_max_histories ct, set sniffer history count showed in output list, def 10");
+    cmdDocs.emplace("set_max_rollbacks", "set_max_rollbacks ct, set sniffer rollback count showed in output list, def 10");
+    cmdDocs.emplace("enable_capture", "enable_capture, enable capture screen, capture current screen image to analysis");
+    cmdDocs.emplace("disable_capture", "disable_capture, disable capture screen");
+    cmdDocs.emplace("capture_interval", "capture_interval ms, capture screen interval time");
+    cmdDocs.emplace("log_capture_time", "log_capture_time, log capture screen cost for profiling");
+    cmdDocs.emplace("dont_log_capture_time", "dont_log_capture_time, close capture screen cost log");
+    cmdDocs.emplace("show_button", "show_button index, show button param package");
+    cmdDocs.emplace("show_stick", "show_stick index, show stick param package");
+    cmdDocs.emplace("show_motion", "show_motion index, show motion param package");
+    cmdDocs.emplace("show_input", "show_input, show gamepad input state");
+    cmdDocs.emplace("dump_shader_info", "dump_shader_info file, request dump shader hash info");
+    cmdDocs.emplace("set_polygon_mode_line", "set_polygon_mode_line 0_or_1, set line render mode");
+    cmdDocs.emplace("set_min_vertex_num", "set_min_vertex_num num, set min vertex num for line render mode, open interval, def 6");
+    cmdDocs.emplace("set_max_vertex_num", "set_max_vertex_num num, set max vertex num for line render mode, open interval, def 64");
+    cmdDocs.emplace("set_min_draw_count", "set_min_draw_count num, set min drawcount for line render mode, for indirect draw, open interval, def 2");
+    cmdDocs.emplace("set_max_draw_count", "set_max_draw_count num, set max drawcount for line render mode, for indirect draw, open interval, def 12");
+    cmdDocs.emplace("add_vs_hash", "add_vs_hash hash, set vs hash for line render mode");
+    cmdDocs.emplace("remove_vs_hash", "remove_vs_hash hash, remove vs hash for line render mode");
+    cmdDocs.emplace("clear_vs_hashes", "clear_vs_hashes, clear all vs hashes for line render mode");
+    cmdDocs.emplace("add_ps_hash", "add_ps_hash hash, set ps hash for line render mode");
+    cmdDocs.emplace("remove_ps_hash", "remove_ps_hash hash, remove ps hash for line render mode");
+    cmdDocs.emplace("clear_ps_hashes", "clear_ps_hashes, clear all ps hashes for line render mode");
+    cmdDocs.emplace("set_line_mode_log_frame_count", "set_line_mode_log_frame_count num, def 2");
+    cmdDocs.emplace("request_line_mode_log", "request_line_mode_log, log shader info in line render mode");
+    cmdDocs.emplace("request_pipeline_debug_args", "request_pipeline_debug_args, log  pipeline debug command args");
 
     //in MemorySniffer
-    cmdDocs.emplace("refreshsnapshot", "refreshsnapshot, snapshot sniffied memory data, same as UI");
-    cmdDocs.emplace("keepunchanged", "keepunchanged, keep unchanged memory data, not refresh data");
-    cmdDocs.emplace("keepchanged", "keepchanged, keep changed memory data, not refresh data");
-    cmdDocs.emplace("keepincreased", "keepincreased, keep increased memory data, not refresh data");
-    cmdDocs.emplace("keepdecreased", "keepdecreased, keep decreased memory data, not refresh data");
-    cmdDocs.emplace("keepvalue", "keepvalue val, keep memory data with value, not refresh data");
-    cmdDocs.emplace("addtotracewrite", "addtotracewrite, add result memory to trace write, same as UI");
-    cmdDocs.emplace("setdebugsnapshot", "setdebugsnapshot 0_or_1");
-    cmdDocs.emplace("clearloginsts", "clearloginsts, clear all log instructions");
-    cmdDocs.emplace("addlogbl", "addlogbl, add BL/BLR/BLRxxx to log instructions");
-    cmdDocs.emplace("addlogbc", "addlogbc, add B.cond/BC.cond/CBNZ/CBZ/TBNZ/TBZ to log instructions");
-    cmdDocs.emplace("addlogb", "addlogb, add B/BR/BRxxx to log instructions");
-    cmdDocs.emplace("addlogret", "addlogret, add RET/RETxxx to log instructions");
-    cmdDocs.emplace("settracescope", "settracescope section_key");
-    cmdDocs.emplace("settracescopebegin", "settracescopebegin addr");
-    cmdDocs.emplace("settracescopeend", "settracescopeend addr");
-    cmdDocs.emplace("settracepid", "settracepid pid");
-    cmdDocs.emplace("cleartrace", "cleartrace");
-    cmdDocs.emplace("starttrace", "starttrace or starttrace ix, start trace immediately");
-    cmdDocs.emplace("stoptrace", "stoptrace or stoptrace ix, stop trace immediately");
-    cmdDocs.emplace("setmaxstepcount", "setmaxstepcount num, max step count per break");
-    cmdDocs.emplace("addtraceread", "addtraceread addr");
-    cmdDocs.emplace("removetraceread", "removetraceread addr");
-    cmdDocs.emplace("addtracewrite", "addtracewrite addr");
-    cmdDocs.emplace("removetracewrite", "removetracewrite addr");
-    cmdDocs.emplace("addtracepointer", "addtracepointer addr");
-    cmdDocs.emplace("removetracepointer", "removetracepointer addr");
-    cmdDocs.emplace("addtracecstring", "addtracecstring addr");
-    cmdDocs.emplace("removetracecstring", "removetracecstring addr");
-    cmdDocs.emplace("addbp", "addbp addr, add breakpoint");
-    cmdDocs.emplace("removebp", "removebp addr, remove breakpoint");
-    cmdDocs.emplace("setstarttracebp", "setstarttracebp addr, add breakpoint for start trace");
-    cmdDocs.emplace("setstoptracebp", "setstoptracebp addr, add breakpoint for stop trace");
-    cmdDocs.emplace("settraceswi", "settraceswi swi, trace software interrupt");
-    cmdDocs.emplace("usepccountarray", "usepccountarray 0_or_1, record pc in trace");
-    cmdDocs.emplace("setmaxpccount", "setmaxpccount num, max pc count for save, def 10");
-    cmdDocs.emplace("startpccount", "startpccount or startpccount ix, start pc count immediately");
-    cmdDocs.emplace("stoppccount", "stoppccount or stoppccount ix, stop pc count immediately");
-    cmdDocs.emplace("clearpccount", "clearpccount, clear pc count info");
-    cmdDocs.emplace("storepccount", "storepccount, store current snapshot as last pc count info");
-    cmdDocs.emplace("keeppccount", "keeppccount, keep last and current pc count info");
-    cmdDocs.emplace("keepnewpccount", "keepnewpccount, keep that not in last pc count info");
-    cmdDocs.emplace("keepsamepccount", "keepsamepccount, keep that both in last and current pc count info");
-    cmdDocs.emplace("savepccount", "savepccount file, save result pc count info");
-    cmdDocs.emplace("cleartracebuffer", "cleartracebuffer");
-    cmdDocs.emplace("savetracebuffer", "savetracebuffer file, save trace buffer data");
-    cmdDocs.emplace("setsession", "setsession handle, set monitor session for software interrupt");
-    cmdDocs.emplace("clearmemscope", "clearmemscope, clear memory search scope");
-    cmdDocs.emplace("setmemscope", "setmemscope section_key, set memory search scope with section key (id or name)");
-    cmdDocs.emplace("setmemscopebegin", "setmemscopebegin addr, set memory search scope");
-    cmdDocs.emplace("setmemscopeend", "setmemscopeend addr, set memory search scope");
-    cmdDocs.emplace("setmempid", "setmempid pid, set memory search process id");
-    cmdDocs.emplace("setmemstep", "setmemstep num, set addr step for memory search");
-    cmdDocs.emplace("setmemsize", "setmemsize num, set data size for memory search");
-    cmdDocs.emplace("setmemrange", "setmemrange num, set data addr range for memory search");
-    cmdDocs.emplace("setmemcount", "setmemcount num, set max count for memory search");
-    cmdDocs.emplace("saveresult", "saveresult file, save result memory snapshot");
-    cmdDocs.emplace("savehistory", "savehistory file, save history memory snapshot");
-    cmdDocs.emplace("saverollback", "saverollback file, save rollback memory snapshot");
-    cmdDocs.emplace("dumpreg", "dumpreg, dump current register value of physics cores");
-    cmdDocs.emplace("dumpsession", "dumpsession, dump sessions info");
-    cmdDocs.emplace("listprocess", "listprocess, list processes info");
-    cmdDocs.emplace("loaddbgscp", "loaddbgscp, load debug/hook bytecode");
-    cmdDocs.emplace("pausedbgscp", "pausedbgscp, pause debug/hook bytecode");
-    cmdDocs.emplace("resumedbgscp", "resumedbgscp, resume debug/hook bytecode");
+    cmdDocs.emplace("refresh_snapshot", "refresh_snapshot, snapshot sniffied memory data, same as UI");
+    cmdDocs.emplace("keep_unchanged", "keep_unchanged, keep unchanged memory data, not refresh data");
+    cmdDocs.emplace("keep_changed", "keep_changed, keep changed memory data, not refresh data");
+    cmdDocs.emplace("keep_increased", "keep_increased, keep increased memory data, not refresh data");
+    cmdDocs.emplace("keep_decreased", "keep_decreased, keep decreased memory data, not refresh data");
+    cmdDocs.emplace("keep_value", "keep_value val, keep memory data with value, not refresh data");
+    cmdDocs.emplace("add_to_trace_write", "add_to_trace_write, add result memory to trace write, same as UI");
+    cmdDocs.emplace("set_debug_snapshot", "set_debug_snapshot 0_or_1");
+    cmdDocs.emplace("clear_log_insts", "clear_log_insts, clear all log instructions");
+    cmdDocs.emplace("add_log_bl", "add_log_bl, add BL/BLR/BLRxxx to log instructions");
+    cmdDocs.emplace("add_log_bc", "add_log_bc, add B.cond/BC.cond/CBNZ/CBZ/TBNZ/TBZ to log instructions");
+    cmdDocs.emplace("add_log_b", "add_log_b, add B/BR/BRxxx to log instructions");
+    cmdDocs.emplace("add_log_ret", "add_log_ret, add RET/RETxxx to log instructions");
+    cmdDocs.emplace("clear_trace_scope", "clear_trace_scope, reset the trace address range and process ID");
+    cmdDocs.emplace("set_trace_scope", "set_trace_scope section_key");
+    cmdDocs.emplace("set_trace_scope_begin", "set_trace_scope_begin addr");
+    cmdDocs.emplace("set_trace_scope_end", "set_trace_scope_end addr");
+    cmdDocs.emplace("set_trace_pid", "set_trace_pid pid");
+    cmdDocs.emplace("clear_trace", "clear_trace");
+    cmdDocs.emplace("start_trace", "start_trace or start_trace ix, start trace immediately");
+    cmdDocs.emplace("stop_trace", "stop_trace or stop_trace ix, stop trace immediately");
+    cmdDocs.emplace("set_max_step_count", "set_max_step_count num, max step count per break");
+    cmdDocs.emplace("add_trace_read", "add_trace_read addr");
+    cmdDocs.emplace("remove_trace_read", "remove_trace_read addr");
+    cmdDocs.emplace("add_trace_write", "add_trace_write addr");
+    cmdDocs.emplace("remove_trace_write", "remove_trace_write addr");
+    cmdDocs.emplace("add_trace_pointer", "add_trace_pointer addr");
+    cmdDocs.emplace("remove_trace_pointer", "remove_trace_pointer addr");
+    cmdDocs.emplace("add_trace_c_string", "add_trace_c_string addr");
+    cmdDocs.emplace("remove_trace_c_string", "remove_trace_c_string addr");
+    cmdDocs.emplace("add_bp", "add_bp addr, add breakpoint");
+    cmdDocs.emplace("remove_bp", "remove_bp addr, remove breakpoint");
+    cmdDocs.emplace("set_start_trace_bp", "set_start_trace_bp addr, add breakpoint for start trace");
+    cmdDocs.emplace("set_stop_trace_bp", "set_stop_trace_bp addr, add breakpoint for stop trace");
+    cmdDocs.emplace("set_trace_swi", "set_trace_swi swi, trace software interrupt");
+    cmdDocs.emplace("use_pc_count_array", "use_pc_count_array 0_or_1, record pc in trace");
+    cmdDocs.emplace("set_max_pc_count", "set_max_pc_count num, max pc count for save, def 10");
+    cmdDocs.emplace("start_pc_count", "start_pc_count or start_pc_count ix, start pc count immediately");
+    cmdDocs.emplace("stop_pc_count", "stop_pc_count or stop_pc_count ix, stop pc count immediately");
+    cmdDocs.emplace("clear_pc_count", "clear_pc_count, clear pc count info");
+    cmdDocs.emplace("store_pc_count", "store_pc_count, store current snapshot as last pc count info");
+    cmdDocs.emplace("keep_pc_count", "keep_pc_count, keep last and current pc count info");
+    cmdDocs.emplace("keep_new_pc_count", "keep_new_pc_count, keep that not in last pc count info");
+    cmdDocs.emplace("keep_same_pc_count", "keep_same_pc_count, keep that both in last and current pc count info");
+    cmdDocs.emplace("save_pc_count", "save_pc_count file, save result pc count info");
+    cmdDocs.emplace("clear_trace_buffer", "clear_trace_buffer");
+    cmdDocs.emplace("save_trace_buffer", "save_trace_buffer file, save trace buffer data");
+    cmdDocs.emplace("set_session", "set_session handle, set monitor session for software interrupt");
+    cmdDocs.emplace("clear_mem_scope", "clear_mem_scope, clear memory search scope");
+    cmdDocs.emplace("set_mem_scope", "set_mem_scope section_key, set memory search scope with section key (id or name)");
+    cmdDocs.emplace("set_mem_scope_begin", "set_mem_scope_begin addr, set memory search scope");
+    cmdDocs.emplace("set_mem_scope_end", "set_mem_scope_end addr, set memory search scope");
+    cmdDocs.emplace("set_mem_pid", "set_mem_pid pid, set memory search process id");
+    cmdDocs.emplace("set_mem_step", "set_mem_step num, set addr step for memory search");
+    cmdDocs.emplace("set_mem_size", "set_mem_size num, set data size for memory search");
+    cmdDocs.emplace("set_mem_range", "set_mem_range num, set data addr range for memory search");
+    cmdDocs.emplace("set_mem_count", "set_mem_count num, set max count for memory search");
+    cmdDocs.emplace("save_result", "save_result file, save result memory snapshot");
+    cmdDocs.emplace("save_history", "save_history file, save history memory snapshot");
+    cmdDocs.emplace("save_rollback", "save_rollback file, save rollback memory snapshot");
+    cmdDocs.emplace("dump_reg", "dump_reg, dump current register value of physics cores");
+    cmdDocs.emplace("dump_session", "dump_session, dump sessions info");
+    cmdDocs.emplace("list_process", "list_process, list processes info");
+    cmdDocs.emplace("load_dbg_scp", "load_dbg_scp, load debug/hook bytecode");
+    cmdDocs.emplace("pause_dbg_scp", "pause_dbg_scp, pause debug/hook bytecode");
+    cmdDocs.emplace("resume_dbg_scp", "resume_dbg_scp, resume debug/hook bytecode");
 }
 
 void DataAnalystWidget::ShowHelp(const std::string& filter)const {
@@ -1642,12 +1671,12 @@ void DataAnalystWidget::RefreshMemoryArgs() {
             }
         });
     }
-    new QListWidgetItem(tr("[set sniffing scope]:setsniffingscope section_id_or_name"), listWidget);
+    new QListWidgetItem(tr("[set sniffing scope]:set_sniffing_scope section_id_or_name"), listWidget);
     new QListWidgetItem(tr("use find_mem([val1,val2,...]) command to get a smaller memory range"), listWidget);
     new QListWidgetItem(tr("or"), listWidget);
     new QListWidgetItem(tr("use search_mem([val1,val2,...]) command to get a smaller memory range"), listWidget);
-    new QListWidgetItem(tr("[mem search scope commands]:clearmemscope, setmemscope main, setmemscopebegin 0x80004000, setmemscopeend 0x87000000, setmempid 0x51"), listWidget);
-    new QListWidgetItem(tr("[mem search arg commands]:setmemstep 4, setmemsize 4, setmemrange 256, setmemcount 10, show_mem(0x21593f0000, 200)"), listWidget);
+    new QListWidgetItem(tr("[mem search scope commands]:clear_mem_scope, set_mem_scope main, set_mem_scope_begin 0x80004000, set_mem_scope_end 0x87000000, set_mem_pid 0x51"), listWidget);
+    new QListWidgetItem(tr("[mem search arg commands]:set_mem_step 4, set_mem_size 4, set_mem_range 256, set_mem_count 10, show_mem(0x21593f0000, 200)"), listWidget);
     new QListWidgetItem(tr("[mem read/write commands]:echo(read_memory(0x21593f0000, 4)), write_memory(0x21593f0000, 127[, 1|2|4|8])"), listWidget);
     new QListWidgetItem(tr("[help command]:help filter, search commands or apis"), listWidget);
 }
@@ -1946,8 +1975,52 @@ void DataAnalystWidget::SaveScreenshot() {
     mainWindow->CaptureScreenshot(false);
 }
 
-void DataAnalystWidget::StartGame() {
-    mainWindow->OnStartGame();
+std::string DataAnalystWidget::StartGame(const std::string& target) {
+    auto query = QString::fromStdString(target);
+    if (query.startsWith(QLatin1Char('"')) && query.endsWith(QLatin1Char('"')) &&
+        query.size() >= 2) {
+        query = query.mid(1, query.size() - 2);
+    }
+    if (query.trimmed().isEmpty()) {
+        return "usage: start \"game path, name, file name, or Program ID\" "
+               "(use resume to continue a paused game)";
+    }
+    if (startingGame) {
+        return "start: a game is already starting";
+    }
+    if (mainWindow->emu_thread || mainWindow->emulation_running || system.IsPoweredOn()) {
+        return "start: wait until the current game is fully stopped";
+    }
+
+    const QFileInfo file(query);
+    startingGame = true;
+    SCOPE_EXIT { startingGame = false; };
+    if (file.isFile()) {
+        mainWindow->BootGame(file.absoluteFilePath(), mainWindow->ApplicationAppletParameters());
+    } else if (file.isAbsolute() || query.startsWith(QStringLiteral("./")) ||
+               query.startsWith(QStringLiteral("../")) || query.startsWith(QStringLiteral(".\\")) ||
+               query.startsWith(QStringLiteral("..\\"))) {
+        return "start: game file not found";
+    } else {
+        const auto error = mainWindow->game_list->StartGameByQuery(query);
+        if (!error.isEmpty()) {
+            return error.toStdString();
+        }
+    }
+    if (!mainWindow->emulation_running) {
+        return "start: game launch failed or was cancelled";
+    }
+    return {};
+}
+
+std::string DataAnalystWidget::ResumeGame() {
+    if (!mainWindow->emulation_running || !mainWindow->emu_thread || system.IsShuttingDown()) {
+        return "resume: no game available to resume";
+    }
+    if (!mainWindow->emu_thread->IsRunning()) {
+        mainWindow->OnStartGame();
+    }
+    return {};
 }
 
 void DataAnalystWidget::PauseGame() {

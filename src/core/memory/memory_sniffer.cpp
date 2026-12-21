@@ -1278,42 +1278,42 @@ void MemorySniffer::AddToTraceWrite() {
 }
 
 bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
-    if (cmd == "refreshsnapshot") {
+    if (cmd == "refresh_snapshot") {
         RefreshSnapshot();
         return true;
-    } else if (cmd == "keepunchanged") {
+    } else if (cmd == "keep_unchanged") {
         KeepUnchanged();
         return true;
-    } else if (cmd == "keepchanged") {
+    } else if (cmd == "keep_changed") {
         KeepChanged();
         return true;
-    } else if (cmd == "keepincreased") {
+    } else if (cmd == "keep_increased") {
         KeepIncreased();
         return true;
-    } else if (cmd == "keepdecreased") {
+    } else if (cmd == "keep_decreased") {
         KeepDecreased();
         return true;
-    } else if (cmd == "keepvalue") {
+    } else if (cmd == "keep_value") {
         uint64_t val = std::stoull(arg, nullptr, 0);
         KeepValue(val);
         return true;
-    } else if (cmd == "addtotracewrite") {
+    } else if (cmd == "add_to_trace_write") {
         AddToTraceWrite();
         return true;
-    } else if (cmd == "setdebugsnapshot") {
+    } else if (cmd == "set_debug_snapshot") {
         impl->debugSnapshot =
             arg == "true" || (std::isdigit(arg[0]) && std::stoi(arg, nullptr, 0) != 0);
         return true;
-    } else if (cmd == "clearloginsts") {
+    } else if (cmd == "clear_log_insts") {
         impl->logInstructions.clear();
         return true;
-    } else if (cmd == "addlogbl") {
+    } else if (cmd == "add_log_bl") {
         impl->logInstructions.push_back(std::make_pair(0xfc000000, 0x94000000)); // BL
         impl->logInstructions.push_back(std::make_pair(0xfffffc1f, 0xd63f0000)); // BLR
         impl->logInstructions.push_back(
             std::make_pair(0xfffff800, 0xd63f0800)); // BLRAA, BLRAAZ, BLRAB, BLRABZ
         return true;
-    } else if (cmd == "addlogbc") {
+    } else if (cmd == "add_log_bc") {
         impl->logInstructions.push_back(std::make_pair(0xff000010, 0x54000000)); // B.cond
         impl->logInstructions.push_back(std::make_pair(0xff000010, 0x54000010)); // BC.cond
         impl->logInstructions.push_back(std::make_pair(0x7f000000, 0x35000000)); // CBNZ
@@ -1321,13 +1321,13 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
         impl->logInstructions.push_back(std::make_pair(0x7f000000, 0x37000000)); // TBNZ
         impl->logInstructions.push_back(std::make_pair(0x7f000000, 0x36000000)); // TBZ
         return true;
-    } else if (cmd == "addlogb") {
+    } else if (cmd == "add_log_b") {
         impl->logInstructions.push_back(std::make_pair(0xfc000000, 0x14000000)); // B
         impl->logInstructions.push_back(std::make_pair(0xfffffc1f, 0xd61f0000)); // BR
         impl->logInstructions.push_back(
             std::make_pair(0xfffff800, 0xd61f0800)); // BRAA, BRAAZ, BRAB, BRABZ
         return true;
-    } else if (cmd == "addlogret") {
+    } else if (cmd == "add_log_ret") {
         impl->logInstructions.push_back(std::make_pair(0xfffffc1f, 0xd65f0000)); // RET
         impl->logInstructions.push_back(std::make_pair(0xfffffbff, 0xd65f0bff)); // RETAA, RETAB
         impl->logInstructions.push_back(
@@ -1335,11 +1335,11 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
         impl->logInstructions.push_back(
             std::make_pair(0xfffffbe0, 0xd65f0be0)); // RETAASPPC, RETABSPPC
         return true;
-    } else if (cmd == "cleartracescope") {
+    } else if (cmd == "clear_trace_scope") {
         impl->traceScopeBegin = impl->traceScopeEnd = 0;
         impl->traceProcessId = 0;
         return true;
-    } else if (cmd == "settracescope") {
+    } else if (cmd == "set_trace_scope") {
         VisitMemoryArgs([this, &key = arg](const char* name, const char* id, u64 base, u64 addr,
                                            u64 size, u64 progId, u64 pid) {
             if (key == name || key == id) {
@@ -1356,16 +1356,16 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
            << " end:" << impl->traceScopeEnd;
         g_MainThreadCaller.SyncLogToView(ss.str());
         return true;
-    } else if (cmd == "settracescopebegin") {
+    } else if (cmd == "set_trace_scope_begin") {
         impl->traceScopeBegin = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "settracescopeend") {
+    } else if (cmd == "set_trace_scope_end") {
         impl->traceScopeEnd = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "settracepid") {
+    } else if (cmd == "set_trace_pid") {
         impl->traceProcessId = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "cleartrace") {
+    } else if (cmd == "clear_trace") {
         auto* pProcess = GetProcess(impl->traceProcessId);
         ClearBreakPoints(pProcess);
         impl->traceAddrsOnRead.clear();
@@ -1376,7 +1376,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
         impl->stopTraceAddr = 0;
         impl->swiForTrace = 0;
         return true;
-    } else if (cmd == "starttrace") {
+    } else if (cmd == "start_trace") {
         if (arg.empty()) {
             for (int ix = 0; ix < static_cast<int>(Core::Hardware::NUM_CPU_CORES); ++ix) {
                 auto&& phyCore = system.Kernel().PhysicalCore(ix);
@@ -1390,7 +1390,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             }
         }
         return true;
-    } else if (cmd == "stoptrace") {
+    } else if (cmd == "stop_trace") {
         if (arg.empty()) {
             for (int ix = 0; ix < static_cast<int>(Core::Hardware::NUM_CPU_CORES); ++ix) {
                 auto&& phyCore = system.Kernel().PhysicalCore(ix);
@@ -1404,46 +1404,46 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             }
         }
         return true;
-    } else if (cmd == "setmaxstepcount") {
+    } else if (cmd == "set_max_step_count") {
         impl->maxStepCount = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "addtraceread") {
+    } else if (cmd == "add_trace_read") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnRead.insert(addr);
         MarkMemoryDebug(impl->traceProcessId, addr, sizeof(uint64_t), true);
         return true;
-    } else if (cmd == "removetraceread") {
+    } else if (cmd == "remove_trace_read") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnRead.erase(addr);
         return true;
-    } else if (cmd == "addtracewrite") {
+    } else if (cmd == "add_trace_write") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnWrite.insert(addr);
         MarkMemoryDebug(impl->traceProcessId, addr, sizeof(uint64_t), true);
         return true;
-    } else if (cmd == "removetracewrite") {
+    } else if (cmd == "remove_trace_write") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnWrite.erase(addr);
         return true;
-    } else if (cmd == "addtracepointer") {
+    } else if (cmd == "add_trace_pointer") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnGetPointer.insert(addr);
         MarkMemoryDebug(impl->traceProcessId, addr, sizeof(uint64_t), true);
         return true;
-    } else if (cmd == "removetracepointer") {
+    } else if (cmd == "remove_trace_pointer") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnGetPointer.erase(addr);
         return true;
-    } else if (cmd == "addtracecstring") {
+    } else if (cmd == "add_trace_c_string") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnReadCString.insert(addr);
         MarkMemoryDebug(impl->traceProcessId, addr, sizeof(uint64_t), true);
         return true;
-    } else if (cmd == "removetracecstring") {
+    } else if (cmd == "remove_trace_c_string") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
         impl->traceAddrsOnReadCString.erase(addr);
         return true;
-    } else if (cmd == "addbp") {
+    } else if (cmd == "add_bp") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
 
         auto* pProcess = GetProcess(impl->traceProcessId);
@@ -1453,7 +1453,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             g_MainThreadCaller.SyncLogToView(ss.str());
         }
         return true;
-    } else if (cmd == "removebp") {
+    } else if (cmd == "remove_bp") {
         uint64_t addr = std::stoull(arg, nullptr, 0);
 
         auto* pProcess = GetProcess(impl->traceProcessId);
@@ -1463,7 +1463,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             g_MainThreadCaller.SyncLogToView(ss.str());
         }
         return true;
-    } else if (cmd == "setstarttracebp") {
+    } else if (cmd == "set_start_trace_bp") {
         auto* pProcess = GetProcess(impl->traceProcessId);
         if (impl->startTraceAddr != 0 && pProcess) {
             RemoveBreakPoint(*pProcess, impl->startTraceAddr);
@@ -1476,7 +1476,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             g_MainThreadCaller.SyncLogToView(ss.str());
         }
         return true;
-    } else if (cmd == "setstoptracebp") {
+    } else if (cmd == "set_stop_trace_bp") {
         auto* pProcess = GetProcess(impl->traceProcessId);
         if (impl->stopTraceAddr != 0 && pProcess) {
             RemoveBreakPoint(*pProcess, impl->stopTraceAddr);
@@ -1489,17 +1489,17 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             g_MainThreadCaller.SyncLogToView(ss.str());
         }
         return true;
-    } else if (cmd == "settraceswi") {
+    } else if (cmd == "set_trace_swi") {
         impl->swiForTrace = std::stoi(arg, nullptr, 0);
         return true;
-    } else if (cmd == "usepccountarray") {
+    } else if (cmd == "use_pc_count_array") {
         impl->usePcCountArray =
             arg == "true" || (std::isdigit(arg[0]) && std::stoi(arg, nullptr, 0) != 0);
         return true;
-    } else if (cmd == "setmaxpccount") {
+    } else if (cmd == "set_max_pc_count") {
         impl->maxPcCount = std::stoi(arg, nullptr, 0);
         return true;
-    } else if (cmd == "startpccount") {
+    } else if (cmd == "start_pc_count") {
         if (arg.empty()) {
             for (int ix = 0; ix < static_cast<int>(Core::Hardware::NUM_CPU_CORES); ++ix) {
                 auto&& phyCore = system.Kernel().PhysicalCore(ix);
@@ -1513,7 +1513,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             }
         }
         return true;
-    } else if (cmd == "stoppccount") {
+    } else if (cmd == "stop_pc_count") {
         if (arg.empty()) {
             for (int ix = 0; ix < static_cast<int>(Core::Hardware::NUM_CPU_CORES); ++ix) {
                 auto&& phyCore = system.Kernel().PhysicalCore(ix);
@@ -1527,33 +1527,33 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             }
         }
         return true;
-    } else if (cmd == "clearpccount") {
+    } else if (cmd == "clear_pc_count") {
         std::scoped_lock<std::mutex> lock(g_trace_pc_lock);
 
         std::memset(impl->pcCountArray, 0, sizeof(impl->pcCountArray));
         impl->pcCountInfo.clear();
         return true;
-    } else if (cmd == "storepccount") {
+    } else if (cmd == "store_pc_count") {
         std::scoped_lock<std::mutex> lock(g_trace_pc_lock);
 
         StorePcCount();
         return true;
-    } else if (cmd == "keeppccount") {
+    } else if (cmd == "keep_pc_count") {
         std::scoped_lock<std::mutex> lock(g_trace_pc_lock);
 
         KeepPcCount();
         return true;
-    } else if (cmd == "keepnewpccount") {
+    } else if (cmd == "keep_new_pc_count") {
         std::scoped_lock<std::mutex> lock(g_trace_pc_lock);
 
         KeepNewPcCount();
         return true;
-    } else if (cmd == "keepsamepccount") {
+    } else if (cmd == "keep_same_pc_count") {
         std::scoped_lock<std::mutex> lock(g_trace_pc_lock);
 
         KeepSamePcCount();
         return true;
-    } else if (cmd == "savepccount") {
+    } else if (cmd == "save_pc_count") {
         std::scoped_lock<std::mutex> lock(g_trace_pc_lock);
 
         std::ofstream of(BraceScriptInterpreter::get_absolutely_path(arg), std::ios::out);
@@ -1561,12 +1561,12 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             DumpPcCount(of, impl->maxPcCount);
         }
         return true;
-    } else if (cmd == "cleartracebuffer") {
+    } else if (cmd == "clear_trace_buffer") {
         std::scoped_lock<std::mutex> lock(g_trace_buffer_lock);
 
         impl->traceBuffer.str("");
         return true;
-    } else if (cmd == "savetracebuffer") {
+    } else if (cmd == "save_trace_buffer") {
         std::scoped_lock<std::mutex> lock(g_trace_buffer_lock);
 
         std::ofstream of(BraceScriptInterpreter::get_absolutely_path(arg), std::ios::out);
@@ -1574,14 +1574,14 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
             of << impl->traceBuffer.str();
         }
         return true;
-    } else if (cmd == "setsession") {
+    } else if (cmd == "set_session") {
         impl->sessionHandle = static_cast<u32>(std::stoul(arg, nullptr, 0));
         return true;
-    } else if (cmd == "clearmemscope") {
+    } else if (cmd == "clear_mem_scope") {
         impl->memSearchScopeBegin = impl->memSearchScopeEnd = 0;
         impl->memSearchProcessId = 0;
         return true;
-    } else if (cmd == "setmemscope") {
+    } else if (cmd == "set_mem_scope") {
         VisitMemoryArgs([this, &key = arg](const char* name, const char* id, u64 base, u64 addr,
                                            u64 size, u64 progId, u64 pid) {
             if (key == name || key == id) {
@@ -1596,42 +1596,42 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
            << " end:" << impl->memSearchScopeEnd << " pid:" << impl->memSearchProcessId;
         g_MainThreadCaller.SyncLogToView(ss.str());
         return true;
-    } else if (cmd == "setmemscopebegin") {
+    } else if (cmd == "set_mem_scope_begin") {
         impl->memSearchScopeBegin = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "setmemscopeend") {
+    } else if (cmd == "set_mem_scope_end") {
         impl->memSearchScopeEnd = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "setmempid") {
+    } else if (cmd == "set_mem_pid") {
         impl->memSearchProcessId = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "setmemstep") {
+    } else if (cmd == "set_mem_step") {
         impl->memSearchStep = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "setmemsize") {
+    } else if (cmd == "set_mem_size") {
         impl->memSearchValueSize = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "setmemrange") {
+    } else if (cmd == "set_mem_range") {
         impl->memSearchResultRange = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "setmemcount") {
+    } else if (cmd == "set_mem_count") {
         impl->memSearchMaxCount = std::stoull(arg, nullptr, 0);
         return true;
-    } else if (cmd == "saveresult") {
+    } else if (cmd == "save_result") {
         SaveResult(arg.c_str());
         return true;
-    } else if (cmd == "savehistory") {
+    } else if (cmd == "save_history") {
         SaveHistory(arg.c_str());
         return true;
-    } else if (cmd == "saverollback") {
+    } else if (cmd == "save_rollback") {
         SaveRollback(arg.c_str());
         return true;
-    } else if (cmd == "dumpreg") {
+    } else if (cmd == "dump_reg") {
         std::stringstream ss;
         DumpRegisterValues(ss, true);
         g_MainThreadCaller.SyncLogToView(ss.str());
         return true;
-    } else if (cmd == "dumpsession") {
+    } else if (cmd == "dump_session") {
         std::scoped_lock<std::mutex> lock(g_session_lock);
 
         std::stringstream ss;
@@ -1646,7 +1646,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
         }
         g_MainThreadCaller.SyncLogToView(ss.str());
         return true;
-    } else if (cmd == "listprocess") {
+    } else if (cmd == "list_process") {
         std::stringstream ss;
         ss << "[processes]";
         for (auto&& proc : system.Kernel().GetProcessList()) {
@@ -1661,7 +1661,7 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
         }
         g_MainThreadCaller.SyncLogToView(ss.str());
         return true;
-    } else if (cmd == "loaddbgscp") {
+    } else if (cmd == "load_dbg_scp") {
 #if defined(__APPLE__)
         const char* dbgscp_path =
             "/Users/dreaman/Documents/GitHub/myuzu/tools/dbg_scp_compiler";
@@ -1674,10 +1674,10 @@ bool MemorySniffer::Exec(const std::string& cmd, const std::string& arg) {
 #endif
         LoadDbgScp(impl->log_path, dbgscp_path);
         return true;
-    } else if (cmd == "pausedbgscp") {
+    } else if (cmd == "pause_dbg_scp") {
         PauseDbgScp();
         return true;
-    } else if (cmd == "resumedbgscp") {
+    } else if (cmd == "resume_dbg_scp") {
         ResumeDbgScp();
         return true;
     }
