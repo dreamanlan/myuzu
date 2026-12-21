@@ -735,18 +735,17 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
 }
 
 void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {
-    if (!renderer_settings.screenshot_requested) {
+    auto request = BeginScreenshot();
+    if (!request) {
         return;
     }
 
-    const auto& layout{renderer_settings.screenshot_framebuffer_layout};
+    const auto& layout = request->layout;
     const auto dst_buffer = RenderToBuffer(framebuffers, layout, VK_FORMAT_B8G8R8A8_UNORM,
                                            layout.width * layout.height * 4);
 
-    std::memcpy(renderer_settings.screenshot_bits, dst_buffer.Mapped().data(),
-                dst_buffer.Mapped().size());
-    renderer_settings.screenshot_complete_callback(false);
-    renderer_settings.screenshot_requested = false;
+    std::memcpy(request->data, dst_buffer.Mapped().data(), dst_buffer.Mapped().size());
+    FinishScreenshot(std::move(*request), false);
 }
 
 std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {

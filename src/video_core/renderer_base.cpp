@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <thread>
+#include <utility>
 
-#include "common/logging/log.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "video_core/renderer_base.h"
@@ -29,23 +29,45 @@ void RendererBase::UpdateCurrentFramebufferLayout() {
 }
 
 bool RendererBase::IsScreenshotPending() const {
-    return renderer_settings.screenshot_requested;
+    std::scoped_lock lock{screenshot_mutex};
+    return screenshot_request.has_value() || screenshot_in_progress;
 }
 
-void RendererBase::RequestScreenshot(void* data, std::function<void(bool)> callback,
-                                     const Layout::FramebufferLayout& layout) {
-    if (renderer_settings.screenshot_requested) {
-        LOG_ERROR(Render, "A screenshot is already requested or in progress, ignoring the request");
-        return;
+u64 RendererBase::RequestScreenshot(void* data, std::function<void(bool)> callback,
+                                    const Layout::FramebufferLayout& layout) {
+    std::scoped_lock lock{screenshot_mutex};
+    if (screenshot_request || screenshot_in_progress) {
+        return 0;
     }
-    auto async_callback{[callback_ = std::move(callback)](bool invert_y) {
-        std::thread t{callback_, invert_y};
-        t.detach();
-    }};
-    renderer_settings.screenshot_bits = data;
-    renderer_settings.screenshot_complete_callback = async_callback;
-    renderer_settings.screenshot_framebuffer_layout = layout;
-    renderer_settings.screenshot_requested = true;
+    const u64 id = ++next_screenshot_id;
+    screenshot_request.emplace(ScreenshotRequest{data, std::move(callback), layout, id});
+    return id;
+}
+
+bool RendererBase::CancelScreenshot(u64 request_id) {
+    std::scoped_lock lock{screenshot_mutex};
+    if (!screenshot_request || screenshot_request->id != request_id) {
+        return false;
+    }
+    screenshot_request.reset();
+    return true;
+}
+
+std::optional<RendererBase::ScreenshotRequest> RendererBase::BeginScreenshot() {
+    std::scoped_lock lock{screenshot_mutex};
+    if (!screenshot_request) {
+        return std::nullopt;
+    }
+    screenshot_in_progress = true;
+    return std::exchange(screenshot_request, std::nullopt);
+}
+
+void RendererBase::FinishScreenshot(ScreenshotRequest request, bool invert_y) {
+    {
+        std::scoped_lock lock{screenshot_mutex};
+        screenshot_in_progress = false;
+    }
+    std::thread{std::move(request.callback), invert_y}.detach();
 }
 
 } // namespace VideoCore

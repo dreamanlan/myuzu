@@ -187,15 +187,13 @@ void RendererOpenGL::RenderToBuffer(std::span<const Tegra::FramebufferConfig> fr
 }
 
 void RendererOpenGL::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {
-    if (!renderer_settings.screenshot_requested) {
+    auto request = BeginScreenshot();
+    if (!request) {
         return;
     }
 
-    RenderToBuffer(framebuffers, renderer_settings.screenshot_framebuffer_layout,
-                   renderer_settings.screenshot_bits);
-
-    renderer_settings.screenshot_complete_callback(true);
-    renderer_settings.screenshot_requested = false;
+    RenderToBuffer(framebuffers, request->layout, request->data);
+    FinishScreenshot(std::move(*request), true);
 }
 
 void RendererOpenGL::RenderAppletCaptureLayer(

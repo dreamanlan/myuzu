@@ -1,5 +1,7 @@
 #pragma once
+#include <functional>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 #include <map>
@@ -14,13 +16,17 @@ namespace Core
 
 namespace BraceScriptInterpreter
 {
+    using CommandReplyFields = std::map<std::string, std::variant<int, std::string>>;
+    using CommandReply = std::function<void(bool, std::string_view, CommandReplyFields)>;
+
     class IBraceScriptApiProvider
     {
     public:
         virtual ~IBraceScriptApiProvider() {}
     public:
         virtual void LogToView(const std::string& info)const = 0;
-        virtual bool ExecCommand(std::string&& cmd, std::string&& arg)const = 0;
+        virtual bool ExecCommand(std::string&& cmd, std::string&& arg,
+                                 const CommandReply& reply)const = 0;
         virtual Core::System& GetSystem()const = 0;
         virtual std::filesystem::path GetYuzuPath() const = 0;
         virtual std::filesystem::path GetLogPath() const = 0;
@@ -80,7 +86,7 @@ namespace BraceScriptInterpreter
     const std::map<std::string, std::string>& GetApiDocs();
     bool Send(std::string&& msg);
     bool Send(std::string&& msgId, MessageArgs&& args);
-    bool Exec(std::string&& cmdLine);
+    bool Exec(std::string&& cmdLine, CommandReply reply = {});
     bool RunCallback(std::string&& msgId, MessageArgs&& args);
     void Tick();
     void Release();

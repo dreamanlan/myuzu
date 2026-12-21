@@ -79,21 +79,22 @@ void IScreenShotApplicationService::CaptureAndSaveScreenshot(AlbumReportOption r
         .pad163{},
     };
 
-    renderer.RequestScreenshot(
-        image_data.data(),
-        [attribute, report_option, this](bool invert_y) {
-            // Convert from BGRA to RGBA
-            for (std::size_t i = 0; i < image_data.size(); i += bytes_per_pixel) {
-                const u8 temp = image_data[i];
-                image_data[i] = image_data[i + 2];
-                image_data[i + 2] = temp;
-            }
+    auto image = std::make_shared<std::vector<u8>>(screenshot_width * screenshot_height *
+                                                   bytes_per_pixel);
+    if (!renderer.RequestScreenshot(
+            image->data(),
+            [attribute, report_option, image, manager = manager](bool invert_y) {
+                for (std::size_t i = 0; i < image->size(); i += bytes_per_pixel) {
+                    std::swap((*image)[i], (*image)[i + 2]);
+                }
 
-            Capture::ApplicationAlbumEntry entry{};
-            manager->FlipVerticallyOnWrite(invert_y);
-            manager->SaveScreenShot(entry, attribute, report_option, image_data, {});
-        },
-        layout);
+                Capture::ApplicationAlbumEntry entry{};
+                manager->FlipVerticallyOnWrite(invert_y);
+                manager->SaveScreenShot(entry, attribute, report_option, *image, {});
+            },
+            layout)) {
+        LOG_WARNING(Service_Capture, "A screenshot is already requested or in progress");
+    }
 }
 
 } // namespace Service::Capture

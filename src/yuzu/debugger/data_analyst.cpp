@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <cmath>
 #include <exception>
 #include <functional>
 #include <iomanip>
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <fmt/format.h>
 
 #include "yuzu/debugger/data_analyst.h"
@@ -27,6 +29,7 @@
 #include "core/frontend/graphics_context.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
+#include "hid_core/hid_util.h"
 #include "core/memory.h"
 #include "core/memory/memory_sniffer.h"
 #include "core/memory/brace_script/brace_script_interpreter.h"
@@ -51,6 +54,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMessageBox>
@@ -58,11 +63,13 @@
 #include <QNetworkProxy>
 #include <QPointer>
 #include <QRandomGenerator>
+#include <QRunnable>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <QThread>
+#include <QThreadPool>
 
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
@@ -95,9 +102,41 @@ struct LocalDslCommandState {
     std::atomic_bool stopping{false};
 };
 
+bool UsesStructuredReply(const QByteArray& command) {
+    const auto end = command.indexOf(' ');
+    const auto word = end < 0 ? command : command.left(end);
+    return word == "input_button" || word == "input_stick" || word == "release_input" ||
+           word == "capture_frame" || word == "get_pixel" || word == "capture_region";
+}
+
+QByteArray LocalDslResponse(u64 id, bool ok, std::string_view status,
+                           const BraceScriptInterpreter::CommandReplyFields& fields = {}) {
+    QJsonObject response;
+    for (const auto& [key, value] : fields) {
+        const auto name = QString::fromStdString(key);
+        if (const auto* number = std::get_if<int>(&value)) {
+            response.insert(name, *number);
+        } else {
+            response.insert(name, QString::fromStdString(std::get<std::string>(value)));
+        }
+    }
+    response.insert(QStringLiteral("request_id"), QString::number(id));
+    response.insert(QStringLiteral("ok"), ok);
+    response.insert(QStringLiteral("status"),
+                    QString::fromLatin1(status.data(), static_cast<int>(status.size())));
+    return QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n';
+}
+
+struct LocalDslRequest {
+    std::atomic_bool cancelled{false};
+    std::mutex mutex;
+    QByteArray response;
+};
+
 class LocalDslWorker : public QObject {
 public:
-    using ExecuteCommand = std::function<void(std::string)>;
+    using CommandReply = BraceScriptInterpreter::CommandReply;
+    using ExecuteCommand = std::function<void(std::string, CommandReply)>;
 
     LocalDslWorker(DataAnalystWidget& widget_, ExecuteCommand execute_,
                    std::shared_ptr<LocalDslCommandState> command_state_)
@@ -190,19 +229,24 @@ private:
         client = &socket;
         const qint64 limit = MaxCommandSize + (tcp ? token.size() + 1 : 0);
         socket.setReadBufferSize(limit + 1);
-        connect(&socket, &QIODevice::readyRead, this,
-                [this, &socket, tcp, limit] { ReadCommand(socket, tcp, limit); });
-        QTimer::singleShot(5000, &socket, [&socket] {
+        auto* read_timeout = new QTimer(&socket);
+        read_timeout->setSingleShot(true);
+        connect(read_timeout, &QTimer::timeout, &socket, [&socket] {
             if (socket.state() == Socket::ConnectedState) {
                 Reply(socket, "ERR timeout waiting for command\n");
             }
         });
-        ReadCommand(socket, tcp, limit);
+        connect(&socket, &QIODevice::readyRead, this,
+                [this, &socket, tcp, limit, read_timeout] {
+                    ReadCommand(socket, tcp, limit, *read_timeout);
+                });
+        read_timeout->start(5000);
+        ReadCommand(socket, tcp, limit, *read_timeout);
     }
 
     template <typename Socket>
-    void ReadCommand(Socket& socket, bool tcp, qint64 limit) {
-        if (socket.state() != Socket::ConnectedState) {
+    void ReadCommand(Socket& socket, bool tcp, qint64 limit, QTimer& read_timeout) {
+        if (!read_timeout.isActive() || socket.state() != Socket::ConnectedState) {
             return;
         }
         if (!socket.canReadLine()) {
@@ -238,29 +282,78 @@ private:
             return;
         }
 
-        // Only the worker reserves the single slot; the GUI releases it after Exec returns.
+        read_timeout.stop();
+        const bool structured = UsesStructuredReply(line.simplified());
+        const auto id = structured ? ++next_request_id : 0;
+        const auto request = structured ? std::make_shared<LocalDslRequest>() : nullptr;
+        CommandReply complete;
+        if (request) {
+            complete = [request, id](bool ok, std::string_view status,
+                                     BraceScriptInterpreter::CommandReplyFields fields) {
+                std::scoped_lock lock{request->mutex};
+                if (!request->cancelled.load() && request->response.isEmpty()) {
+                    request->response = LocalDslResponse(id, ok, status, fields);
+                }
+            };
+        }
+
         command_state->pending.store(true);
         const bool posted = QMetaObject::invokeMethod(
             &widget,
-            [state = command_state, run = execute, command = line.toStdString()]() mutable {
+            [state = command_state, run = execute, command = line.toStdString(), request,
+             complete]() mutable {
                 SCOPE_EXIT { state->pending.store(false); };
-                if (state->stopping.load()) {
+                if (state->stopping.load() || (request && request->cancelled.load())) {
                     return;
                 }
                 try {
-                    run(std::move(command));
+                    run(std::move(command), complete);
                 } catch (const std::exception& e) {
                     LOG_ERROR(Frontend, "Local DSL command failed: {}", e.what());
+                    if (complete) {
+                        complete(false, "command_failed", {});
+                    }
                 }
             },
             Qt::QueuedConnection);
         if (!posted) {
             command_state->pending.store(false);
-            Reply(socket, "ERR could not dispatch command\n");
+            Reply(socket, structured ? LocalDslResponse(id, false, "dispatch_failed")
+                                     : QByteArray{"ERR could not dispatch command\n"});
             return;
         }
-        // Acknowledge enqueueing, not execution or script completion.
-        Reply(socket, "OK dispatched\n");
+        if (!structured) {
+            Reply(socket, "OK dispatched\n");
+            return;
+        }
+        WaitForReply(socket, request, id);
+    }
+
+    template <typename Socket>
+    void WaitForReply(Socket& socket, std::shared_ptr<LocalDslRequest> request, u64 id) {
+        auto* timer = new QTimer(&socket);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        connect(&socket, &Socket::disconnected, timer, [timer, request] {
+            timer->stop();
+            request->cancelled.store(true);
+        });
+        connect(timer, &QTimer::timeout, &socket, [&socket, timer, request, id, deadline] {
+            QByteArray response;
+            {
+                std::scoped_lock lock{request->mutex};
+                response = std::move(request->response);
+                if (response.isEmpty() && std::chrono::steady_clock::now() < deadline) {
+                    return;
+                }
+                request->cancelled.store(true);
+            }
+            timer->stop();
+            if (socket.state() == Socket::ConnectedState) {
+                Reply(socket, response.isEmpty() ? LocalDslResponse(id, false, "request_timeout")
+                                                 : response);
+            }
+        });
+        timer->start(10);
     }
 
     bool MatchesToken(const QByteArray& line) const {
@@ -277,6 +370,7 @@ private:
     std::optional<QTemporaryDir> directory;
     QTemporaryFile token_file{this};
     QByteArray token;
+    u64 next_request_id = 0;
     QPointer<QIODevice> client;
     QLocalServer server{this};
     QTcpServer tcp_server{this};
@@ -458,7 +552,29 @@ public:
         }
         m_Widget.AddLog(info);
     }
-    virtual bool ExecCommand(std::string&& cmd, std::string&& arg)const override {
+    bool ExecCommand(std::string&& cmd, std::string&& arg,
+                     const BraceScriptInterpreter::CommandReply& reply) const override {
+        if (reply) {
+            if (cmd == "capture_frame" || cmd == "release_input") {
+                if (!arg.empty()) {
+                    reply(false, "invalid_arguments", {});
+                } else if (cmd == "capture_frame") {
+                    m_Widget.CaptureFrame(reply);
+                } else {
+                    m_Widget.ReleaseLocalInput();
+                    reply(true, "input_released", {});
+                }
+                return true;
+            }
+            if (cmd == "get_pixel" || cmd == "capture_region") {
+                m_Widget.ReadCapturedFrame(arg, cmd == "capture_region", reply);
+                return true;
+            }
+            if (cmd == "input_button" || cmd == "input_stick") {
+                m_Widget.ApplyLocalInput(arg, cmd == "input_button", reply);
+                return true;
+            }
+        }
         {
             std::stringstream ss;
             ss << "command: " << cmd;
@@ -936,6 +1052,12 @@ void DataAnalystWidget::InitCmdDocs() {
     //in DataAnalyst
     cmdDocs.emplace("help", "help filter, show commands and apis");
     cmdDocs.emplace("screenshot", "screenshot, save a built-in screenshot without a dialog");
+    cmdDocs.emplace("input_button", "input_button button hold_ms, hold a virtual button for 1-5000 ms (local DSL)");
+    cmdDocs.emplace("input_stick", "input_stick left|right x y hold_ms, set virtual stick axes in [-1, 1] for 1-5000 ms (local DSL)");
+    cmdDocs.emplace("release_input", "release_input, clear held local DSL controls");
+    cmdDocs.emplace("capture_frame", "capture_frame, wait for a new screenshot and return its frame ID and size (local DSL)");
+    cmdDocs.emplace("get_pixel", "get_pixel frame_id x y, read RGB from the latest captured frame (local DSL)");
+    cmdDocs.emplace("capture_region", "capture_region frame_id x y width height, save a PNG crop of the latest captured frame (local DSL)");
     cmdDocs.emplace("present_diag", "present_diag, capture same-frame Vulkan display sources, composition, and two diagnostic probes");
     cmdDocs.emplace("scene_diag", "scene_diag [first_pass [fragment_hash descriptor]], capture Vulkan color attachments and trace bindings; optionally read texture element 0 before a matching pass");
     cmdDocs.emplace("start", "start \"path, game name, file name, or Program ID\", load a game when emulation is stopped");
@@ -1242,11 +1364,12 @@ DataAnalystWidget::DataAnalystWidget(Core::System& system_, std::shared_ptr<Inpu
 
     if (UISettings::values.enable_local_dsl.GetValue()) {
         localDslServer = std::make_unique<LocalDslServer>(
-            *this, UISettings::values.local_dsl_port.GetValue(), [this](std::string command) {
+            *this, UISettings::values.local_dsl_port.GetValue(),
+            [this](std::string command, CommandReply reply) {
                 if (!updateTimer.isActive()) {
                     updateTimer.start();
                 }
-                BraceScriptInterpreter::Exec(std::move(command));
+                BraceScriptInterpreter::Exec(std::move(command), std::move(reply));
             });
     }
 
@@ -1254,7 +1377,17 @@ DataAnalystWidget::DataAnalystWidget(Core::System& system_, std::shared_ptr<Inpu
 }
 
 void DataAnalystWidget::StopLocalDslServer() {
+    ResetLocalGameControl(true);
     localDslServer.reset();
+}
+
+void DataAnalystWidget::ResetLocalGameControl(bool game_ended) {
+    ReleaseLocalInput();
+    CancelFrameCapture(game_ended ? "game_ended" : "paused");
+    if (game_ended) {
+        observedFrame = {};
+        screenImage = {};
+    }
 }
 
 DataAnalystWidget::~DataAnalystWidget() {
@@ -1286,6 +1419,8 @@ void DataAnalystWidget::closeEvent(QCloseEvent* event) {
 }
 
 void DataAnalystWidget::OnUpdate() {
+    ReleaseLocalInput(true);
+    PollFrameCapture();
     Core::g_MainThreadCaller.TickWork();
     BraceScriptInterpreter::Tick();
 
@@ -1789,32 +1924,302 @@ void DataAnalystWidget::RemoveExcessResults() {
     }
 }
 
-void DataAnalystWidget::CaptureScreen() {
-    if (!captureEnabled)
-        return;
-    auto& renderer = system.Renderer();
-    const f32 res_scale = Settings::values.resolution_info.up_factor;
+struct DataAnalystWidget::FrameCapture {
+    QImage image;
+    CommandReply reply;
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    std::atomic_bool ready{false};
+    u64 renderer_id = 0;
+};
 
-    if (renderer.IsScreenshotPending()) {
-        return;
+const char* DataAnalystWidget::GameControlError() const {
+    if (!mainWindow->emu_thread || !mainWindow->emulation_running || !system.IsPoweredOn()) {
+        return "no_game";
     }
-
-    uint64_t stTime = BraceScriptInterpreter::GetTimeUs();
-    const Layout::FramebufferLayout slayout{Layout::FrameLayoutFromResolutionScale(res_scale)};
-    if (screenImage.width() != static_cast<int>(slayout.width) || screenImage.height() != static_cast<int>(slayout.height)) {
-        screenImage = QImage(slayout.width, slayout.height, QImage::Format_RGB32);
+    if (system.IsShuttingDown()) {
+        return "game_ended";
     }
-    renderer.RequestScreenshot(
-        screenImage.bits(),
-        [stTime, this](bool invert_y) {
-        screenImage = std::move(screenImage).mirrored(false, invert_y);
-        uint64_t edTime = BraceScriptInterpreter::GetTimeUs();
-        if (logCaptureTimeConsuming) {
-            AddLog("capture: " + std::to_string(edTime - stTime) + "us");
-        }
-    }, slayout);
+    if (!mainWindow->emu_thread->IsRunning()) {
+        return "paused";
+    }
+    return nullptr;
 }
 
+void DataAnalystWidget::CaptureScreen() {
+    if (captureEnabled && !pendingFrame && !GameControlError()) {
+        CaptureFrame({});
+    }
+}
+
+void DataAnalystWidget::CaptureFrame(CommandReply reply) {
+    const auto fail = [&reply](const char* status) {
+        if (reply) {
+            reply(false, status, {});
+        }
+    };
+    if (const char* error = GameControlError()) {
+        fail(error);
+        return;
+    }
+    const auto backend = Settings::values.renderer_backend.GetValue();
+    if (backend == Settings::RendererBackend::Null) {
+        fail("capture_unsupported");
+        return;
+    }
+    if (backend == Settings::RendererBackend::Vulkan && !renderWindow->IsShown()) {
+        fail("window_minimized");
+        return;
+    }
+    if (pendingFrame && reply && !pendingFrame->reply) {
+        CancelFrameCapture("capture_replaced");
+    }
+    auto& renderer = system.Renderer();
+    if (pendingFrame || renderer.IsScreenshotPending()) {
+        fail("capture_busy");
+        return;
+    }
+    const auto capture_layout =
+        Layout::FrameLayoutFromResolutionScale(Settings::values.resolution_info.up_factor);
+    auto frame = std::make_shared<FrameCapture>();
+    frame->image = QImage(capture_layout.width, capture_layout.height, QImage::Format_RGB32);
+    if (frame->image.isNull()) {
+        fail("image_allocation_failed");
+        return;
+    }
+    frame->renderer_id = renderer.RequestScreenshot(
+        frame->image.bits(),
+        [frame](bool invert_y) {
+            if (invert_y) {
+                frame->image = frame->image.mirrored(false, true);
+            }
+            frame->ready.store(true, std::memory_order_release);
+        },
+        capture_layout);
+    if (!frame->renderer_id) {
+        fail("capture_busy");
+        return;
+    }
+    frame->reply = std::move(reply);
+    pendingFrame = std::move(frame);
+}
+
+void DataAnalystWidget::PollFrameCapture() {
+    if (!pendingFrame) {
+        return;
+    }
+    if (const char* error = GameControlError()) {
+        CancelFrameCapture(error);
+        return;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - pendingFrame->started;
+    if (!pendingFrame->ready.load(std::memory_order_acquire)) {
+        if (elapsed >= std::chrono::seconds(2)) {
+            CancelFrameCapture("no_new_frame");
+        }
+        return;
+    }
+    auto frame = std::exchange(pendingFrame, {});
+    if (frame->image.isNull()) {
+        if (frame->reply) {
+            frame->reply(false, "image_allocation_failed", {});
+        }
+        return;
+    }
+    if (frame->reply) {
+        observedFrame = std::move(frame->image);
+        ++observedFrameId;
+        frame->reply(true, "frame_ready", {{"frame_id", std::to_string(observedFrameId)},
+                                           {"width", observedFrame.width()},
+                                           {"height", observedFrame.height()}});
+    } else {
+        screenImage = std::move(frame->image);
+        if (logCaptureTimeConsuming) {
+            AddLog("capture: " + std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()) + "us");
+        }
+    }
+}
+
+void DataAnalystWidget::CancelFrameCapture(const char* reason) {
+    auto frame = std::exchange(pendingFrame, {});
+    if (!frame) {
+        return;
+    }
+    if (system.IsPoweredOn()) {
+        system.Renderer().CancelScreenshot(frame->renderer_id);
+    }
+    auto reply = std::move(frame->reply);
+    if (reply) {
+        reply(false, reason, {});
+    }
+}
+
+void DataAnalystWidget::ReleaseLocalInput(bool expired_only) {
+    if (localButtons.empty() && localSticks.empty()) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    auto* gamepad = inputSubSystem->GetVirtualGamepad();
+    const auto release = [now, expired_only](auto& inputs, auto reset) {
+        for (auto it = inputs.begin(); it != inputs.end();) {
+            if (expired_only && it->second > now) {
+                ++it;
+                continue;
+            }
+            const auto [port, control] = it->first;
+            it = inputs.erase(it);
+            reset(port, control);
+        }
+    };
+    release(localButtons, [gamepad](std::size_t port, int button) {
+        gamepad->SetButtonState(port, button, false);
+    });
+    release(localSticks, [gamepad](std::size_t port, int stick) {
+        gamepad->SetStickPosition(port, stick, 0.0f, 0.0f);
+    });
+}
+
+void DataAnalystWidget::ReadCapturedFrame(const std::string& arg, bool region,
+                                        const CommandReply& reply) {
+    const auto args = QByteArray::fromStdString(arg).simplified().split(' ');
+    const auto fail = [&reply](const char* status) { reply(false, status, {}); };
+    if (args.size() != (region ? 5 : 3)) {
+        fail("invalid_arguments");
+        return;
+    }
+    bool valid_id = false, valid_x = false, valid_y = false;
+    const auto id = args[0].toULongLong(&valid_id);
+    const int x = args[1].toInt(&valid_x);
+    const int y = args[2].toInt(&valid_y);
+    bool valid_w = true, valid_h = true;
+    const int width = region ? args[3].toInt(&valid_w) : 1;
+    const int height = region ? args[4].toInt(&valid_h) : 1;
+    if (!valid_id || !valid_x || !valid_y || !valid_w || !valid_h || width <= 0 || height <= 0) {
+        fail("invalid_arguments");
+        return;
+    }
+    if (observedFrame.isNull() || id != observedFrameId) {
+        fail("frame_unavailable");
+        return;
+    }
+    if (!observedFrame.valid(x, y) || width > observedFrame.width() - x ||
+        height > observedFrame.height() - y) {
+        fail("out_of_bounds");
+        return;
+    }
+    if (!region) {
+        const auto color = observedFrame.pixel(x, y);
+        reply(true, "pixel_ready", {{"frame_id", std::to_string(id)}, {"r", qRed(color)},
+                                   {"g", qGreen(color)}, {"b", qBlue(color)}});
+        return;
+    }
+    const auto output = QString::fromStdString(
+        Common::FS::GetYuzuPathString(Common::FS::YuzuPath::ScreenshotsDir));
+    if (regionExporting->exchange(true)) {
+        fail("export_busy");
+        return;
+    }
+    bool submitted = false;
+    SCOPE_EXIT {
+        if (!submitted) {
+            regionExporting->store(false);
+        }
+    };
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [image = observedFrame, rect = QRect(x, y, width, height), output, reply, id,
+         exporting = regionExporting] {
+            SCOPE_EXIT { exporting->store(false); };
+            try {
+                QTemporaryFile png(QDir(output).filePath(QStringLiteral("region-XXXXXX.png")));
+                if (!QDir{}.mkpath(output) || !png.open() || !image.copy(rect).save(&png, "PNG") ||
+                    !png.flush()) {
+                    reply(false, "save_failed", {});
+                    return;
+                }
+                png.close();
+                png.setAutoRemove(false);
+                reply(true, "region_saved", {{"frame_id", std::to_string(id)},
+                                             {"width", rect.width()}, {"height", rect.height()},
+                                             {"path", png.fileName().toStdString()}});
+            } catch (const std::exception&) {
+                reply(false, "save_failed", {});
+            }
+        }));
+    submitted = true;
+}
+
+void DataAnalystWidget::ApplyLocalInput(const std::string& arg, bool button,
+                                      const CommandReply& reply) {
+    const auto args = QByteArray::fromStdString(arg).simplified().split(' ');
+    const auto fail = [&reply](const char* status) { reply(false, status, {}); };
+    if (args.size() != (button ? 2 : 4)) {
+        fail("invalid_arguments");
+        return;
+    }
+    bool valid_hold = false;
+    const int hold_ms = args.back().toInt(&valid_hold);
+    if (!valid_hold || hold_ms < 1 || hold_ms > 5000) {
+        fail("invalid_hold_ms");
+        return;
+    }
+    int control;
+    float x = 0.0f, y = 0.0f;
+    if (button) {
+        using Button = InputCommon::VirtualGamepad::VirtualButton;
+        static const std::map<QByteArray, Button> buttons{
+            {"a", Button::ButtonA}, {"b", Button::ButtonB}, {"x", Button::ButtonX},
+            {"y", Button::ButtonY}, {"l_stick", Button::StickL}, {"r_stick", Button::StickR},
+            {"l", Button::TriggerL}, {"r", Button::TriggerR}, {"zl", Button::TriggerZL},
+            {"zr", Button::TriggerZR}, {"plus", Button::ButtonPlus}, {"minus", Button::ButtonMinus},
+            {"left", Button::ButtonLeft}, {"up", Button::ButtonUp}, {"right", Button::ButtonRight},
+            {"down", Button::ButtonDown},
+        };
+        const auto found = buttons.find(args[0].toLower());
+        if (found == buttons.end()) {
+            fail("invalid_button");
+            return;
+        }
+        control = static_cast<int>(found->second);
+    } else {
+        const auto side = args[0].toLower();
+        if (side != "left" && side != "right") {
+            fail("invalid_stick");
+            return;
+        }
+        control = static_cast<int>(side == "left" ? InputCommon::VirtualGamepad::VirtualStick::Left
+                                                   : InputCommon::VirtualGamepad::VirtualStick::Right);
+        bool valid_x = false, valid_y = false;
+        x = args[1].toFloat(&valid_x);
+        y = args[2].toFloat(&valid_y);
+        if (!valid_x || !valid_y || !std::isfinite(x) || !std::isfinite(y) || std::abs(x) > 1.0f ||
+            std::abs(y) > 1.0f) {
+            fail("invalid_stick_position");
+            return;
+        }
+    }
+    if (const char* error = GameControlError()) {
+        fail(error);
+        return;
+    }
+    auto& hid = system.HIDCore();
+    using Pad = Core::HID::NpadIdType;
+    const bool handheld = hid.GetEmulatedController(Pad::Handheld)->IsConnected();
+    if (!handheld && !hid.GetEmulatedController(Pad::Player1)->IsConnected()) {
+        fail("no_controller");
+        return;
+    }
+    const auto port = Service::HID::NpadIdTypeToIndex(handheld ? Pad::Handheld : Pad::Player1);
+    auto* gamepad = inputSubSystem->GetVirtualGamepad();
+    const auto expires = std::chrono::steady_clock::now() + std::chrono::milliseconds(hold_ms);
+    if (button) {
+        localButtons[{port, control}] = expires;
+        gamepad->SetButtonState(port, control, true);
+    } else {
+        localSticks[{port, control}] = expires;
+        gamepad->SetStickPosition(port, control, x, y);
+    }
+    reply(true, "input_applied", {{"player", std::string(handheld ? "handheld" : "player_1")},
+                                  {"hold_ms", hold_ms}});
+}
 
 void DataAnalystWidget::FocusRenderWindow() {
     if (!renderWindow->hasFocus())
@@ -2309,10 +2714,12 @@ bool DataAnalystWidget::GetButtonState(int button_id) {
     return false;
 }
 void DataAnalystWidget::SetButtonState(std::size_t player_index, int button_id, bool value) {
+    localButtons.erase({player_index, button_id});
     FocusRenderWindow();
     inputSubSystem->GetVirtualGamepad()->SetButtonState(player_index, button_id, value);
 }
 void DataAnalystWidget::SetStickPosition(std::size_t player_index, int axis_id, float x_value, float y_value) {
+    localSticks.erase({player_index, axis_id});
     FocusRenderWindow();
     inputSubSystem->GetVirtualGamepad()->SetStickPosition(player_index, axis_id, x_value, y_value);
 }

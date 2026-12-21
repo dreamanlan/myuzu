@@ -2097,6 +2097,7 @@ bool GMainWindow::OnShutdownBegin() {
     }
 
     system->SetShuttingDown(true);
+    dataAnalystWidget->ResetLocalGameControl(true);
     discord_rpc->Pause();
 
     RequestGameExit();
@@ -2152,6 +2153,7 @@ void GMainWindow::OnEmulationStopped() {
     }
 
     emulation_running = false;
+    dataAnalystWidget->ResetLocalGameControl(true);
 
     discord_rpc->Update();
 
@@ -3452,6 +3454,7 @@ void GMainWindow::OnRestartGame() {
 
 void GMainWindow::OnPauseGame() {
     emu_thread->SetRunning(false);
+    dataAnalystWidget->ResetLocalGameControl(false);
     play_time_manager->Stop();
     UpdateMenuState();
     AllowOSSleep();

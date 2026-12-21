@@ -3,9 +3,10 @@
 
 #pragma once
 
-#include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 #include "common/common_funcs.h"
 #include "common/common_types.h"
@@ -19,14 +20,6 @@ class GraphicsContext;
 } // namespace Core::Frontend
 
 namespace VideoCore {
-
-struct RendererSettings {
-    // Screenshot
-    std::atomic<bool> screenshot_requested{false};
-    void* screenshot_bits{};
-    std::function<void(bool)> screenshot_complete_callback;
-    Layout::FramebufferLayout screenshot_framebuffer_layout;
-};
 
 class RendererBase {
 public:
@@ -82,35 +75,41 @@ public:
         return render_window;
     }
 
-    [[nodiscard]] RendererSettings& Settings() {
-        return renderer_settings;
-    }
-
-    [[nodiscard]] const RendererSettings& Settings() const {
-        return renderer_settings;
-    }
-
     /// Refreshes the settings common to all renderers
     void RefreshBaseSettings();
 
-    /// Returns true if a screenshot is being processed
+    /// Returns true if a screenshot is queued or being read back.
     bool IsScreenshotPending() const;
 
-    /// Request a screenshot of the next frame
-    void RequestScreenshot(void* data, std::function<void(bool)> callback,
-                           const Layout::FramebufferLayout& layout);
+    /// Request a screenshot of the next frame. Returns zero when the slot is busy.
+    u64 RequestScreenshot(void* data, std::function<void(bool)> callback,
+                          const Layout::FramebufferLayout& layout);
+    bool CancelScreenshot(u64 request_id);
 
 protected:
+    struct ScreenshotRequest {
+        void* data;
+        std::function<void(bool)> callback;
+        Layout::FramebufferLayout layout;
+        u64 id;
+    };
+
+    std::optional<ScreenshotRequest> BeginScreenshot();
+    void FinishScreenshot(ScreenshotRequest request, bool invert_y);
+
     Core::Frontend::EmuWindow& render_window; ///< Reference to the render window handle.
     std::unique_ptr<Core::Frontend::GraphicsContext> context;
     f32 m_current_fps = 0.0f; ///< Current framerate, should be set by the renderer
     int m_current_frame = 0;  ///< Current frame, should be set by the renderer
 
-    RendererSettings renderer_settings;
-
 private:
     /// Updates the framebuffer layout of the contained render window handle.
     void UpdateCurrentFramebufferLayout();
+
+    mutable std::mutex screenshot_mutex;
+    std::optional<ScreenshotRequest> screenshot_request;
+    u64 next_screenshot_id = 0;
+    bool screenshot_in_progress = false;
 };
 
 } // namespace VideoCore

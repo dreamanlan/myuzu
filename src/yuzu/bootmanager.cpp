@@ -1021,18 +1021,25 @@ void GRenderWindow::CaptureScreenshot(const QString& screenshot_path) {
         return Layout::DefaultFrameLayout(width, height);
     }()};
 
-    screenshot_image = QImage(QSize(layout.width, layout.height), QImage::Format_RGB32);
-    renderer.RequestScreenshot(
-        screenshot_image.bits(),
-        [=, this](bool invert_y) {
+    auto image = std::make_shared<QImage>(QSize(layout.width, layout.height), QImage::Format_RGB32);
+    if (image->isNull()) {
+        LOG_ERROR(Frontend, "Failed to allocate screenshot image");
+        return;
+    }
+    const auto request_id = renderer.RequestScreenshot(
+        image->bits(),
+        [image, screenshot_path](bool invert_y) {
             const std::string std_screenshot_path = screenshot_path.toStdString();
-            if (screenshot_image.mirrored(false, invert_y).save(screenshot_path)) {
+            if (image->mirrored(false, invert_y).save(screenshot_path)) {
                 LOG_INFO(Frontend, "Screenshot saved to \"{}\"", std_screenshot_path);
             } else {
                 LOG_ERROR(Frontend, "Failed to save screenshot to \"{}\"", std_screenshot_path);
             }
         },
         layout);
+    if (!request_id) {
+        LOG_WARNING(Render, "A screenshot is already requested or in progress, ignoring the request");
+    }
 }
 
 bool GRenderWindow::IsLoadingComplete() const {

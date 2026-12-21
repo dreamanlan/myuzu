@@ -13,7 +13,7 @@ VirtualGamepad::VirtualGamepad(std::string input_engine_) : InputEngine(std::mov
 }
 
 void VirtualGamepad::SetButtonState(std::size_t player_index, int button_id, bool value) {
-    if (player_index > PlayerIndexCount) {
+    if (player_index >= PlayerIndexCount) {
         return;
     }
     const auto identifier = GetIdentifier(player_index);
@@ -26,7 +26,7 @@ void VirtualGamepad::SetButtonState(std::size_t player_index, VirtualButton butt
 
 void VirtualGamepad::SetStickPosition(std::size_t player_index, int axis_id, float x_value,
                                       float y_value) {
-    if (player_index > PlayerIndexCount) {
+    if (player_index >= PlayerIndexCount) {
         return;
     }
     const auto identifier = GetIdentifier(player_index);

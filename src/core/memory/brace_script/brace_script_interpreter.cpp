@@ -141,16 +141,21 @@ std::vector<std::string> split_string(const std::string& s, const std::string& d
         tokens.push_back(ss.str());
     return tokens;
 }
-static inline std::string get_first_unquoted_arg(const std::string& str, size_t& pos) {
+static inline std::string get_first_unquoted_arg(const std::string& str, size_t& pos,
+                                                bool process_escapes) {
     size_t len = str.length();
+    pos = len;
     if (len >= 2 && (str[0] == '"' || str[0] == '\'')) {
         std::stringstream ss;
         for (size_t ix = 1; ix < len; ++ix) {
             char c = str[ix];
-            if (c == '\\') {
+            if (process_escapes && c == '\\') {
                 ++ix;
             } else if (c == str[0]) {
                 if (ix < len - 1 && c == str[ix + 1]) {
+                    if (!process_escapes) {
+                        ss << c << c;
+                    }
                     ++ix;
                 } else {
                     pos = ix + 1;
@@ -12137,11 +12142,13 @@ static inline void Prepare() {
 }
 
 int SplitCmd(const std::string& cmdLine, std::string& first, std::string& second) {
-    std::string cmdStr(cmdLine);
-    cmdStr = trim_string(cmdStr);
-    size_t pos1 = cmdStr.find('(');
-    size_t pos2 = cmdStr.rfind(')');
-    if (pos1 != std::string::npos && pos2 != std::string::npos) {
+    std::string cmdStr = trim_string(cmdLine);
+    const auto pos1 = cmdStr.find('(');
+    const auto pos2 = cmdStr.rfind(')');
+    const auto head_end = cmdStr.find_first_of(" \t\r\n\f\v(");
+    const auto after_head = cmdStr.find_first_not_of(" \t\r\n\f\v", head_end);
+    bool process_escapes = false;
+    if (pos1 != std::string::npos && pos2 != std::string::npos && after_head == pos1) {
         if (nullptr == tls_pDslBufferForCommand) {
             tls_pDslBufferForCommand = new DslBufferForCommand();
         } else {
@@ -12180,18 +12187,19 @@ int SplitCmd(const std::string& cmdLine, std::string& first, std::string& second
                 replace_all(cmdStr, ";", " ");
                 replace_all(cmdStr, ")", "");
                 cmdStr = trim_string(cmdStr);
+                process_escapes = true;
             }
         }
     }
     size_t pos;
-    std::string firstStr = get_first_unquoted_arg(cmdStr, pos);
+    std::string firstStr = get_first_unquoted_arg(cmdStr, pos, process_escapes);
     if (pos >= cmdStr.length()) {
         first = firstStr;
         return 1;
     } else {
         first = firstStr;
         second = trim_string(cmdStr.substr(pos + 1));
-        std::string temp = get_first_unquoted_arg(second, pos);
+        std::string temp = get_first_unquoted_arg(second, pos, process_escapes);
         if (pos >= second.length()) {
             second = temp;
         }
@@ -12223,16 +12231,7 @@ bool Send(std::string&& msg) {
 bool Send(std::string&& msgId, MessageArgs&& args) {
     return BraceScriptManager::SendMessage(std::move(msgId), std::move(args));
 }
-bool Exec(std::string&& cmdStr) {
-    if (tls_pApiProvider != nullptr) {
-        const auto command = trim_string(cmdStr);
-        if (command == "start" || command.starts_with("start ") || command.starts_with("start\t")) {
-            // Pass the file path verbatim instead of applying DSL escaping.
-            if (tls_pApiProvider->ExecCommand("start", trim_string(command.substr(5)))) {
-                return false;
-            }
-        }
-    }
+bool Exec(std::string&& cmdStr, CommandReply reply) {
     std::string cmd, arg;
     SplitCmd(cmdStr, cmd, arg);
     if (cmd == "import") {
@@ -12297,7 +12296,7 @@ bool Exec(std::string&& cmdStr) {
     } else {
         bool handled = false;
         if (nullptr != tls_pApiProvider) {
-            handled = tls_pApiProvider->ExecCommand(std::move(cmd), std::move(arg));
+            handled = tls_pApiProvider->ExecCommand(std::move(cmd), std::move(arg), reply);
         }
         if (!handled) {
             Prepare();
@@ -12358,7 +12357,10 @@ bool Send(std::string&& msg) {
 bool Send(std::string&& msgId, MessageArgs&& args) {
     return false;
 }
-bool Exec(std::string&& cmdLine) {
+bool Exec(std::string&& cmdLine, CommandReply reply) {
+    if (reply) {
+        reply(false, "interpreter_unavailable", {});
+    }
     return false;
 }
 bool RunCallback(std::string&& msgId, MessageArgs&& args);

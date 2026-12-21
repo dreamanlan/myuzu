@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <vector>
@@ -21,6 +23,7 @@
 #include <QImage>
 #include "common/common_types.h"
 #include "common/fs/path_util.h"
+#include "core/memory/brace_script/brace_script_interpreter.h"
 
 namespace Core {
     class System;
@@ -85,6 +88,7 @@ public:
     void ShowHelp(const std::string& filter)const;
     void AddLog(const std::string& info);
     void StopLocalDslServer();
+    void ResetLocalGameControl(bool game_ended);
     void Reset();
     void EnableSniffer();
     void DisableSniffer();
@@ -132,7 +136,17 @@ private:
     }
     void RefreshResultList(const char* tag, bool full);
     void RemoveExcessResults();
+    struct FrameCapture;
+    using CommandReply = BraceScriptInterpreter::CommandReply;
+
     void CaptureScreen();
+    void CaptureFrame(CommandReply reply);
+    void PollFrameCapture();
+    void CancelFrameCapture(const char* reason);
+    const char* GameControlError() const;
+    void ReadCapturedFrame(const std::string& arg, bool region, const CommandReply& reply);
+    void ApplyLocalInput(const std::string& arg, bool button, const CommandReply& reply);
+    void ReleaseLocalInput(bool expired_only = false);
     void FocusRenderWindow();
     void ShowButtonParam(int index);
     void ShowStickParam(int index);
@@ -155,6 +169,12 @@ private:
     GRenderWindow* renderWindow;
     bool startingGame = false;
     QImage screenImage;
+    std::shared_ptr<FrameCapture> pendingFrame;
+    QImage observedFrame;
+    u64 observedFrameId = 0;
+    std::shared_ptr<std::atomic_bool> regionExporting = std::make_shared<std::atomic_bool>(false);
+    std::map<std::pair<std::size_t, int>, std::chrono::steady_clock::time_point> localButtons;
+    std::map<std::pair<std::size_t, int>, std::chrono::steady_clock::time_point> localSticks;
     uint64_t lastTime;
     uint64_t screenCaptureInterval;
     bool captureEnabled;

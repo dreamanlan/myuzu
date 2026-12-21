@@ -260,9 +260,6 @@ private:
     // should instead be shared from
     std::shared_ptr<Core::Frontend::GraphicsContext> main_context;
 
-    /// Temporary storage of the screenshot taken
-    QImage screenshot_image;
-
     QByteArray geometry;
 
     QWidget* child_widget = nullptr;
