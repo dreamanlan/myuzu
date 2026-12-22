@@ -5982,6 +5982,218 @@ namespace BraceScriptInterpreter
     private:
         std::unique_ptr<AbstractSelectApiProvider> m_ApiProvider;
     };
+    struct TupleValue final
+    {
+        Brace::VariableInfo Values;
+        std::vector<Brace::RegisterInfo> Items;
+
+        static Brace::ReferenceInfo Resolve(const Brace::OperandRuntimeInfo& info, Brace::VariableInfo& gvars, Brace::VariableInfo& lvars)
+        {
+            auto& vars = info.IsGlobal ? gvars : lvars;
+            if (info.Type == Brace::BRACE_DATA_TYPE_REF)
+                return Brace::VarGetRef(vars, info.VarIndex);
+            return Brace::ReferenceInfo(info.Type, info.ObjectTypeId, info.VarIndex, &vars);
+        }
+
+        static const std::shared_ptr<void>* GetObject(const Brace::ReferenceInfo& value)
+        {
+            if (value.Vars && value.Type == Brace::BRACE_DATA_TYPE_OBJECT && value.ObjectTypeId == CUSTOM_BRACE_OBJECT_TYPE_TUPLE)
+                return &Brace::VarGetObject(*value.Vars, value.VarIndex);
+            return nullptr;
+        }
+    };
+
+    class TupleExp final : public Brace::AbstractBraceApi
+    {
+        struct Item
+        {
+            Brace::BraceApiExecutor Eval;
+            Brace::OperandRuntimeInfo Source;
+            Brace::VarAssignPtr Copy;
+        };
+    public:
+        explicit TupleExp(Brace::BraceCodeStructure& interpreter) :Brace::AbstractBraceApi(interpreter)
+        {}
+    protected:
+        bool LoadFunction(const Brace::FuncInfo& func, const DslData::FunctionData& data, Brace::OperandLoadtimeInfo& resultInfo, Brace::BraceApiExecutor& executor) override
+        {
+            if (data.IsHighOrder() || data.GetParamClassUnmasked() != DslData::FunctionData::PARAM_CLASS_PARENTHESES || data.GetParamNum() < 2) {
+                LogError("expected at least two tuple items, line: " + std::to_string(data.GetLine()));
+                return false;
+            }
+            for (int ix = 0; ix < data.GetParamNum(); ++ix) {
+                Brace::OperandLoadtimeInfo info;
+                auto eval = LoadHelper(*data.GetParam(ix), info);
+                if (info.VarIndex == INVALID_INDEX) {
+                    LogError("invalid tuple item, line: " + std::to_string(data.GetLine()));
+                    return false;
+                }
+                auto type = info.GetLoadTimeRealType(info.IsGlobal ? *GlobalFuncInfo() : func);
+                if (!CanAssign(type.Type, type.ObjectTypeId, type.Type, type.ObjectTypeId)) {
+                    LogError("invalid tuple item type, line: " + std::to_string(data.GetLine()));
+                    return false;
+                }
+                m_Items.push_back({std::move(eval), info, Brace::GetVarAssignPtr(type.Type, false, type.Type, false)});
+            }
+            resultInfo = Brace::OperandLoadtimeInfo();
+            resultInfo.Type = Brace::BRACE_DATA_TYPE_OBJECT;
+            resultInfo.ObjectTypeId = CUSTOM_BRACE_OBJECT_TYPE_TUPLE;
+            resultInfo.Name = GenTempVarName();
+            resultInfo.VarIndex = AllocVariable(resultInfo.Name, resultInfo.Type, resultInfo.ObjectTypeId);
+            m_ResultIndex = resultInfo.VarIndex;
+            executor.attach(this, &TupleExp::Execute);
+            return true;
+        }
+    private:
+        int Execute(Brace::BraceRuntime& runtime, Brace::VariableInfo& gvars, Brace::VariableInfo& lvars) const
+        {
+            auto tuple = std::make_shared<TupleValue>();
+            tuple->Items.reserve(m_Items.size());
+            for (const auto& item : m_Items) {
+                if (!item.Eval.isNull()) {
+                    int flow = item.Eval(runtime, gvars, lvars);
+                    if (flow != Brace::BRACE_FLOW_CONTROL_NORMAL || runtime.IsForceQuit())
+                        return flow;
+                }
+                auto src = TupleValue::Resolve(item.Source, gvars, lvars);
+                Brace::RegisterInfo value;
+                value.Type = src.Type;
+                value.ObjectTypeId = src.ObjectTypeId;
+                value.VarIndex = tuple->Values.AllocVariable(src.Type);
+                item.Copy(tuple->Values, value.VarIndex, *src.Vars, src.VarIndex);
+                tuple->Items.push_back(value);
+            }
+            Brace::VarSetObject(lvars, m_ResultIndex, std::move(tuple));
+            return Brace::BRACE_FLOW_CONTROL_NORMAL;
+        }
+    private:
+        std::vector<Item> m_Items;
+        int m_ResultIndex = INVALID_INDEX;
+    };
+
+    class TupleSetExp final : public Brace::AbstractBraceApi
+    {
+        struct Pattern
+        {
+            Brace::OperandRuntimeInfo Target;
+            std::vector<Pattern> Children;
+        };
+        struct Binding
+        {
+            Brace::ReferenceInfo Dest;
+            Brace::ReferenceInfo Source;
+            Brace::VarAssignPtr Copy;
+        };
+    public:
+        explicit TupleSetExp(Brace::BraceCodeStructure& interpreter) :Brace::AbstractBraceApi(interpreter)
+        {}
+    protected:
+        bool LoadFunction(const Brace::FuncInfo&, const DslData::FunctionData& data, Brace::OperandLoadtimeInfo& resultInfo, Brace::BraceApiExecutor& executor) override
+        {
+            if ((data.GetId() != "=" && data.GetId() != "tuple_set") || data.IsHighOrder() || data.GetParamNum() != 2 ||
+                data.GetParam(0)->GetSyntaxType() != DslData::ISyntaxComponent::TYPE_FUNCTION || !LoadPattern(*data.GetParam(0), m_Pattern)) {
+                LogError("expected a tuple pattern of existing variables, line: " + std::to_string(data.GetLine()));
+                return false;
+            }
+            Brace::OperandLoadtimeInfo info;
+            m_Eval = LoadHelper(*data.GetParam(1), info);
+            if (info.VarIndex == INVALID_INDEX) {
+                LogError("invalid tuple_set value, line: " + std::to_string(data.GetLine()));
+                return false;
+            }
+            m_Source = info;
+            resultInfo = Brace::OperandLoadtimeInfo();
+            resultInfo.Type = Brace::BRACE_DATA_TYPE_BOOL;
+            resultInfo.Name = GenTempVarName();
+            resultInfo.VarIndex = AllocVariable(resultInfo.Name, resultInfo.Type, resultInfo.ObjectTypeId);
+            m_ResultIndex = resultInfo.VarIndex;
+            executor.attach(this, &TupleSetExp::Execute);
+            return true;
+        }
+    private:
+        bool LoadPattern(const DslData::ISyntaxComponent& syntax, Pattern& pattern)
+        {
+            if (syntax.GetSyntaxType() == DslData::ISyntaxComponent::TYPE_FUNCTION) {
+                const auto& group = static_cast<const DslData::FunctionData&>(syntax);
+                if (group.HaveId() || group.IsHighOrder() || group.GetParamClassUnmasked() != DslData::FunctionData::PARAM_CLASS_PARENTHESES || group.GetParamNum() == 0)
+                    return false;
+                pattern.Children.resize(group.GetParamNum());
+                for (int ix = 0; ix < group.GetParamNum(); ++ix) {
+                    if (!LoadPattern(*group.GetParam(ix), pattern.Children[ix]))
+                        return false;
+                }
+                return true;
+            }
+            if (syntax.GetSyntaxType() != DslData::ISyntaxComponent::TYPE_VALUE || syntax.GetIdType() != DslData::ValueData::VALUE_TYPE_IDENTIFIER)
+                return false;
+            const auto& id = syntax.GetId();
+            if (id.empty() || (id[0] != '$' && id[0] != '@'))
+                return false;
+            bool isGlobal = id[0] == '@';
+            const auto* var = isGlobal ? GetGlobalVarInfo(id) : GetVarInfo(id);
+            if (!var)
+                return false;
+            pattern.Target = Brace::OperandRuntimeInfo(var->Type, var->ObjectTypeId, var->VarIndex, isGlobal);
+            return true;
+        }
+
+        bool Match(const Pattern& pattern, const Brace::ReferenceInfo& src, Brace::VariableInfo& gvars, Brace::VariableInfo& lvars, std::vector<Binding>& bindings) const
+        {
+            if (!src.Vars)
+                return false;
+            const auto count = pattern.Children.size();
+            if (count == 0) {
+                auto dest = TupleValue::Resolve(pattern.Target, gvars, lvars);
+                if (!dest.Vars || !CanAssign(dest.Type, dest.ObjectTypeId, src.Type, src.ObjectTypeId))
+                    return false;
+                auto copy = Brace::GetVarAssignPtr(dest.Type, false, src.Type, false);
+                if (!copy)
+                    return false;
+                bindings.push_back({dest, src, copy});
+                return true;
+            }
+            if (count == 1)
+                return Match(pattern.Children[0], src, gvars, lvars, bindings);
+            const auto* object = TupleValue::GetObject(src);
+            auto* tuple = object ? static_cast<TupleValue*>(object->get()) : nullptr;
+            if (!tuple || tuple->Items.size() != count)
+                return false;
+            for (size_t ix = 0; ix < count; ++ix) {
+                const auto& item = tuple->Items[ix];
+                if (!Match(pattern.Children[ix], Brace::ReferenceInfo(item.Type, item.ObjectTypeId, item.VarIndex, &tuple->Values), gvars, lvars, bindings))
+                    return false;
+            }
+            return true;
+        }
+
+        int Execute(Brace::BraceRuntime& runtime, Brace::VariableInfo& gvars, Brace::VariableInfo& lvars) const
+        {
+            if (!m_Eval.isNull()) {
+                int flow = m_Eval(runtime, gvars, lvars);
+                if (flow != Brace::BRACE_FLOW_CONTROL_NORMAL || runtime.IsForceQuit())
+                    return flow;
+            }
+            auto src = TupleValue::Resolve(m_Source, gvars, lvars);
+            const auto* object = TupleValue::GetObject(src);
+            // Bindings may point into the source tuple even when one target replaces it.
+            const auto keepAlive = object ? *object : std::shared_ptr<void>();
+            std::vector<Binding> bindings;
+            bool matched = Match(m_Pattern, src, gvars, lvars, bindings);
+            if (matched) {
+                for (const auto& binding : bindings) {
+                    binding.Copy(*binding.Dest.Vars, binding.Dest.VarIndex, *binding.Source.Vars, binding.Source.VarIndex);
+                }
+            }
+            Brace::VarSetBool(lvars, m_ResultIndex, matched);
+            return Brace::BRACE_FLOW_CONTROL_NORMAL;
+        }
+    private:
+        Pattern m_Pattern;
+        Brace::BraceApiExecutor m_Eval;
+        Brace::OperandRuntimeInfo m_Source;
+        int m_ResultIndex = INVALID_INDEX;
+    };
+
     class ArrayExp final : public Brace::AbstractBraceApi
     {
         enum ArrayCategory

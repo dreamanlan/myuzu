@@ -10994,6 +10994,8 @@ inline void BraceScriptManager::InitGlobalBraceObjectInfo() {
                                        "string"); // fake obj info for string
     ObjectInfoMgr().AddBraceObjectInfo(CUSTOM_BRACE_OBJECT_TYPE_CPP_MEM_MODIFY_INFO,
                                        BRACE_OBJECT_CATEGORY_SPECIAL, "MemoryModifyInfo");
+    ObjectInfoMgr().AddBraceObjectInfo(CUSTOM_BRACE_OBJECT_TYPE_TUPLE,
+                                       BRACE_OBJECT_CATEGORY_INTERNAL_FIXED_OBJECT, "tuple");
 
     ObjectInfoMgr().AddBraceObjectInfo(CUSTOM_BRACE_OBJECT_TYPE_BOOL_ARRAY,
                                        BRACE_OBJECT_CATEGORY_INTERNAL_FIXED_OBJECT,
@@ -11468,6 +11470,10 @@ inline void BraceScriptManager::InitBraceScript(Brace::BraceScript*& pBraceScrip
                               "lambda expression, (args) => {...} or (args)int => {...} or "
                               "[...](args) => {...} or [...](args)int => {...} lambda expression",
                               new Brace::BraceApiFactory<LambdaExp>());
+    pBraceScript->RegisterApi("tuple", "(v1,v2,...) or tuple(v1,v2,...)",
+                              new Brace::BraceApiFactory<TupleExp>());
+    pBraceScript->RegisterApi("tuple_set", "(var1,var2,...) = value or tuple_set((var1,var2,...),value)",
+                              new Brace::BraceApiFactory<TupleSetExp>());
     pBraceScript->RegisterApi("array",
                               "[v1,v2,...] or array(v1,v2,...) or array<:type:>(v1,v2,...) object",
                               new Brace::BraceApiFactory<ArrayExp>());
