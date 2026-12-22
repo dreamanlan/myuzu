@@ -418,9 +418,14 @@ void SDLDriver::CloseJoystick(SDL_Joystick* sdl_joystick) {
     }
 }
 
-void SDLDriver::PumpEvents() const {
-    if (initialized) {
+void SDLDriver::PumpEvents(bool pump_window_events) const {
+    if (!initialized) {
+        return;
+    }
+    if (pump_window_events) {
         SDL_PumpEvents();
+    } else {
+        SDL_JoystickUpdate();
     }
 }
 

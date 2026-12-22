@@ -320,10 +320,10 @@ struct InputSubsystem::Impl {
 #endif
     }
 
-    void PumpEvents() const {
+    void PumpEvents([[maybe_unused]] bool pump_window_events) const {
         update_engine->PumpEvents();
 #ifdef HAVE_SDL2
-        sdl->PumpEvents();
+        sdl->PumpEvents(pump_window_events);
 #endif
     }
 
@@ -484,8 +484,8 @@ void InputSubsystem::StopMapping() const {
     impl->mapping_factory->StopMapping();
 }
 
-void InputSubsystem::PumpEvents() const {
-    impl->PumpEvents();
+void InputSubsystem::PumpEvents(bool pump_window_events) const {
+    impl->PumpEvents(pump_window_events);
 }
 
 std::string GenerateKeyboardParam(int key_code) {

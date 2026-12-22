@@ -4814,7 +4814,12 @@ void GMainWindow::UpdateInputDrivers() {
     if (!input_subsystem) {
         return;
     }
+#ifdef __APPLE__
+    // Qt owns the AppKit event loop. Pumping window events through SDL can duplicate text input.
+    input_subsystem->PumpEvents(/*pump_window_events=*/false);
+#else
     input_subsystem->PumpEvents();
+#endif
 }
 
 void GMainWindow::HideMouseCursor() {

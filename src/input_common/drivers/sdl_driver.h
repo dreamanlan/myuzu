@@ -36,7 +36,7 @@ public:
     /// Unregisters SDL device factories and shut them down.
     ~SDLDriver() override;
 
-    void PumpEvents() const;
+    void PumpEvents(bool pump_window_events) const;
 
     /// Handle SDL_Events for joysticks from SDL_PollEvent
     void HandleGameControllerEvent(const SDL_Event& event);

@@ -161,8 +161,8 @@ public:
     /// Stop polling from all backends.
     void StopMapping() const;
 
-    /// Signals SDL driver for new input events
-    void PumpEvents() const;
+    /// Polls input devices. Skip SDL window events when the frontend handles them itself.
+    void PumpEvents(bool pump_window_events = true) const;
 
 private:
     struct Impl;
