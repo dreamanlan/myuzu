@@ -6012,18 +6012,55 @@ namespace BraceScriptInterpreter
             Brace::VarAssignPtr Copy;
         };
     public:
+        struct OperandType
+        {
+            Brace::OperandTypeInfo Type;
+            std::vector<OperandType> Items;
+        };
+
         explicit TupleExp(Brace::BraceCodeStructure& interpreter) :Brace::AbstractBraceApi(interpreter)
         {}
+
+        static bool LoadLiteral(Brace::BraceCodeStructure& interpreter, const DslData::ISyntaxComponent& syntax, Brace::OperandLoadtimeInfo& info, Brace::BraceApiExecutor& executor, OperandType& type)
+        {
+            const auto* node = &syntax;
+            while (node && node->GetSyntaxType() == DslData::ISyntaxComponent::TYPE_FUNCTION) {
+                const auto* call = static_cast<const DslData::FunctionData*>(node);
+                if (call->IsHighOrder() || call->GetParamClassUnmasked() != DslData::FunctionData::PARAM_CLASS_PARENTHESES)
+                    break;
+                if (!call->HaveId() && call->GetParamNum() == 1) {
+                    node = call->GetParam(0);
+                    continue;
+                }
+                if (call->GetId() == "tuple" || (!call->HaveId() && call->GetParamNum() >= 2)) {
+                    auto* tuple = new TupleExp(interpreter);
+                    interpreter.AddApiInstance(tuple);
+                    tuple->LoadTuple(*tuple->CurFuncInfo(), *call, info, executor, &type);
+                    return true;
+                }
+                break;
+            }
+            return false;
+        }
     protected:
         bool LoadFunction(const Brace::FuncInfo& func, const DslData::FunctionData& data, Brace::OperandLoadtimeInfo& resultInfo, Brace::BraceApiExecutor& executor) override
+        {
+            return LoadTuple(func, data, resultInfo, executor, nullptr);
+        }
+    private:
+        bool LoadTuple(const Brace::FuncInfo& func, const DslData::FunctionData& data, Brace::OperandLoadtimeInfo& resultInfo, Brace::BraceApiExecutor& executor, OperandType* tupleType)
         {
             if (data.IsHighOrder() || data.GetParamClassUnmasked() != DslData::FunctionData::PARAM_CLASS_PARENTHESES || data.GetParamNum() < 2) {
                 LogError("expected at least two tuple items, line: " + std::to_string(data.GetLine()));
                 return false;
             }
             for (int ix = 0; ix < data.GetParamNum(); ++ix) {
+                const auto& syntax = *data.GetParam(ix);
                 Brace::OperandLoadtimeInfo info;
-                auto eval = LoadHelper(*data.GetParam(ix), info);
+                Brace::BraceApiExecutor eval;
+                OperandType itemType;
+                if (!tupleType || !LoadLiteral(GetCodeStructure(), syntax, info, eval, itemType))
+                    eval = LoadHelper(syntax, info);
                 if (info.VarIndex == INVALID_INDEX) {
                     LogError("invalid tuple item, line: " + std::to_string(data.GetLine()));
                     return false;
@@ -6034,6 +6071,10 @@ namespace BraceScriptInterpreter
                     return false;
                 }
                 m_Items.push_back({std::move(eval), info, Brace::GetVarAssignPtr(type.Type, false, type.Type, false)});
+                if (tupleType) {
+                    itemType.Type = type;
+                    tupleType->Items.push_back(std::move(itemType));
+                }
             }
             resultInfo = Brace::OperandLoadtimeInfo();
             resultInfo.Type = Brace::BRACE_DATA_TYPE_OBJECT;
@@ -6076,6 +6117,7 @@ namespace BraceScriptInterpreter
         struct Pattern
         {
             Brace::OperandRuntimeInfo Target;
+            std::string NewName;
             std::vector<Pattern> Children;
         };
         struct Binding
@@ -6084,22 +6126,37 @@ namespace BraceScriptInterpreter
             Brace::ReferenceInfo Source;
             Brace::VarAssignPtr Copy;
         };
+        using TargetTypes = std::unordered_map<std::string, Brace::OperandTypeInfo>;
     public:
         explicit TupleSetExp(Brace::BraceCodeStructure& interpreter) :Brace::AbstractBraceApi(interpreter)
         {}
     protected:
-        bool LoadFunction(const Brace::FuncInfo&, const DslData::FunctionData& data, Brace::OperandLoadtimeInfo& resultInfo, Brace::BraceApiExecutor& executor) override
+        bool LoadFunction(const Brace::FuncInfo& func, const DslData::FunctionData& data, Brace::OperandLoadtimeInfo& resultInfo, Brace::BraceApiExecutor& executor) override
         {
+            bool hasNewTarget = false;
             if ((data.GetId() != "=" && data.GetId() != "tuple_set") || data.IsHighOrder() || data.GetParamNum() != 2 ||
-                data.GetParam(0)->GetSyntaxType() != DslData::ISyntaxComponent::TYPE_FUNCTION || !LoadPattern(*data.GetParam(0), m_Pattern)) {
-                LogError("expected a tuple pattern of existing variables, line: " + std::to_string(data.GetLine()));
+                data.GetParam(0)->GetSyntaxType() != DslData::ISyntaxComponent::TYPE_FUNCTION || !LoadPattern(*data.GetParam(0), m_Pattern, hasNewTarget)) {
+                LogError("expected a tuple pattern of variables, line: " + std::to_string(data.GetLine()));
                 return false;
             }
             Brace::OperandLoadtimeInfo info;
-            m_Eval = LoadHelper(*data.GetParam(1), info);
+            TupleExp::OperandType sourceType;
+            const auto& source = *data.GetParam(1);
+            if (!hasNewTarget || !TupleExp::LoadLiteral(GetCodeStructure(), source, info, m_Eval, sourceType))
+                m_Eval = LoadHelper(source, info);
             if (info.VarIndex == INVALID_INDEX) {
                 LogError("invalid tuple_set value, line: " + std::to_string(data.GetLine()));
                 return false;
+            }
+            if (hasNewTarget) {
+                sourceType.Type = info.GetLoadTimeRealType(info.IsGlobal ? *GlobalFuncInfo() : func);
+                TargetTypes types;
+                if (const auto* name = InferTargets(m_Pattern, &sourceType, types)) {
+                    LogError("cannot infer type of tuple_set target " + *name + "; define it before destructuring, line: " + std::to_string(data.GetLine()));
+                    return false;
+                }
+                if (!BindNewTargets(m_Pattern, types))
+                    return false;
             }
             m_Source = info;
             resultInfo = Brace::OperandLoadtimeInfo();
@@ -6111,15 +6168,15 @@ namespace BraceScriptInterpreter
             return true;
         }
     private:
-        bool LoadPattern(const DslData::ISyntaxComponent& syntax, Pattern& pattern)
+        bool LoadPattern(const DslData::ISyntaxComponent& syntax, Pattern& pattern, bool& hasNewTarget)
         {
             if (syntax.GetSyntaxType() == DslData::ISyntaxComponent::TYPE_FUNCTION) {
-                const auto& group = static_cast<const DslData::FunctionData&>(syntax);
-                if (group.HaveId() || group.IsHighOrder() || group.GetParamClassUnmasked() != DslData::FunctionData::PARAM_CLASS_PARENTHESES || group.GetParamNum() == 0)
+                const auto* group = static_cast<const DslData::FunctionData*>(&syntax);
+                if (group->HaveId() || group->IsHighOrder() || group->GetParamClassUnmasked() != DslData::FunctionData::PARAM_CLASS_PARENTHESES || group->GetParamNum() == 0)
                     return false;
-                pattern.Children.resize(group.GetParamNum());
-                for (int ix = 0; ix < group.GetParamNum(); ++ix) {
-                    if (!LoadPattern(*group.GetParam(ix), pattern.Children[ix]))
+                pattern.Children.resize(group->GetParamNum());
+                for (int ix = 0; ix < group->GetParamNum(); ++ix) {
+                    if (!LoadPattern(*group->GetParam(ix), pattern.Children[ix], hasNewTarget))
                         return false;
                 }
                 return true;
@@ -6129,11 +6186,61 @@ namespace BraceScriptInterpreter
             const auto& id = syntax.GetId();
             if (id.empty() || (id[0] != '$' && id[0] != '@'))
                 return false;
-            bool isGlobal = id[0] == '@';
-            const auto* var = isGlobal ? GetGlobalVarInfo(id) : GetVarInfo(id);
-            if (!var)
-                return false;
-            pattern.Target = Brace::OperandRuntimeInfo(var->Type, var->ObjectTypeId, var->VarIndex, isGlobal);
+            const bool isGlobal = id[0] == '@';
+            if (const auto* var = isGlobal ? GetGlobalVarInfo(id) : GetVarInfo(id)) {
+                pattern.Target = Brace::OperandRuntimeInfo(var->Type, var->ObjectTypeId, var->VarIndex, isGlobal);
+            }
+            else {
+                pattern.NewName = id;
+                hasNewTarget = true;
+            }
+            return true;
+        }
+
+        const std::string* InferTargets(const Pattern& pattern, const TupleExp::OperandType* source, TargetTypes& types) const
+        {
+            const auto count = pattern.Children.size();
+            if (count == 0) {
+                const auto& name = pattern.NewName;
+                if (name.empty() || types.find(name) != types.end() || (name[0] == '@' ? GetGlobalVarInfo(name) : GetVarInfo(name)))
+                    return nullptr;
+                if (!source || source->Type.Type == Brace::BRACE_DATA_TYPE_UNKNOWN)
+                    return &name;
+                types.emplace(name, source->Type);
+                return nullptr;
+            }
+            if (count == 1)
+                return InferTargets(pattern.Children[0], source, types);
+            const bool hasItems = source && source->Items.size() == count;
+            for (size_t ix = 0; ix < count; ++ix) {
+                if (const auto* name = InferTargets(pattern.Children[ix], hasItems ? &source->Items[ix] : nullptr, types))
+                    return name;
+            }
+            return nullptr;
+        }
+
+        bool BindNewTargets(Pattern& pattern, const TargetTypes& types)
+        {
+            if (!pattern.NewName.empty()) {
+                const auto& name = pattern.NewName;
+                const bool isGlobal = name[0] == '@';
+                if (const auto* var = isGlobal ? GetGlobalVarInfo(name) : GetVarInfo(name)) {
+                    pattern.Target = Brace::OperandRuntimeInfo(var->Type, var->ObjectTypeId, var->VarIndex, isGlobal);
+                }
+                else {
+                    const auto& type = types.at(name);
+                    const int index = isGlobal ? AllocGlobalVariable(name, type.Type, type.ObjectTypeId) : AllocVariable(name, type.Type, type.ObjectTypeId);
+                    if (index == INVALID_INDEX) {
+                        LogError("cannot allocate tuple_set target " + name);
+                        return false;
+                    }
+                    pattern.Target = Brace::OperandRuntimeInfo(type.Type, type.ObjectTypeId, index, isGlobal);
+                }
+            }
+            for (auto& child : pattern.Children) {
+                if (!BindNewTargets(child, types))
+                    return false;
+            }
             return true;
         }
 
